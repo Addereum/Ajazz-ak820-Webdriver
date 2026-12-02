@@ -64,6 +64,7 @@ CONFIG_DIR = os.path.expanduser("~/.config/ak820")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 LOCALE_SEARCH_DIRS = [
+    "/usr/share/ak820-tray/locales",
     os.path.join(SCRIPT_DIR, "locales"),
     os.path.expanduser("~/.local/share/ak820-tray/locales"),
     os.path.join(CONFIG_DIR, "locales"),
@@ -298,7 +299,8 @@ class AK820Tray:
             ICON_ACTIVE,
             AppIndicator.IndicatorCategory.HARDWARE,
         )
-        self.indicator.set_icon_theme_path(ICON_THEME_PATH)
+        if os.path.exists(os.path.join(ICON_THEME_PATH, "hicolor", "64x64", "apps", f"{ICON_ACTIVE}.png")):
+            self.indicator.set_icon_theme_path(ICON_THEME_PATH)
         self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
         self.indicator.set_title("AJAZZ AK820 Web Driver")
 

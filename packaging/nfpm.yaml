@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# nFPM package definition for .rpm (Fedora/openSUSE/RHEL), .deb (Ubuntu/Debian),
+# and .pkg.tar.zst (Arch Linux).
+# Build via: VERSION=0.1.0 nfpm package -f packaging/nfpm.yaml -p rpm|deb|archlinux -t packaging/dist/
+
+name: "ak820-tray"
+arch: "all"
+platform: "linux"
+version: "${VERSION}"
+release: "1"
+section: "utils"
+priority: "optional"
+maintainer: "Addereum <https://github.com/Addereum>"
+homepage: "https://github.com/Addereum/Ajazz-ak820-Webdriver"
+license: "AGPL-3.0-only"
+description: |
+  Linux system-tray companion and local WebHID driver for the AJAZZ AK820 keyboard.
+  Provides direct hidraw lighting and hardware quick controls, automatic game profile
+  switching (arRPC, Steam AppID, Linux processes), multilingual UI (EN/DE/ES/FR),
+  and an on-demand local web driver service.
+
+overrides:
+  rpm:
+    depends:
+      - python3
+      - python3-gobject
+      - gtk3
+      - libayatana-appindicator-gtk3
+      - python3-websockets
+    recommends:
+      - gnome-shell-extension-appindicator
+  deb:
+    depends:
+      - python3
+      - python3-gi
+      - gir1.2-gtk-3.0
+      - gir1.2-ayatanaappindicator3-0.1
+      - python3-websockets
+  archlinux:
+    depends:
+      - python
+      - python-gobject
+      - gtk3
+      - libayatana-appindicator
+      - python-websockets
+
+contents:
+  - src: contrib/linux-tray/ak820-tray.py
+    dst: /usr/share/ak820-tray/ak820-tray.py
+    file_info:
+      mode: 0755
+
+  - src: contrib/linux-tray/ak820_hid.py
+    dst: /usr/share/ak820-tray/ak820_hid.py
+    file_info:
+      mode: 0644
+
+  - src: contrib/linux-tray/config.example.json
+    dst: /usr/share/ak820-tray/config.example.json
+    file_info:
+      mode: 0644
+
+  - src: contrib/linux-tray/locales/*.json
+    dst: /usr/share/ak820-tray/locales/
+    file_info:
+      mode: 0644
+
+  - src: /usr/share/ak820-tray/ak820-tray.py
+    dst: /usr/bin/ak820-tray
+    type: symlink
+
+  - src: dist/**
+    dst: /usr/share/ak820-webdriver/dist
+
+  - src: packaging/systemd/ak820-tray.service
+    dst: /usr/lib/systemd/user/ak820-tray.service
+    file_info:
+      mode: 0644
+
+  - src: packaging/systemd/ak820-webdriver.service
+    dst: /usr/lib/systemd/user/ak820-webdriver.service
+    file_info:
+      mode: 0644
+
+  - src: contrib/linux-tray/99-ajazz-ak820.rules
+    dst: /usr/lib/udev/rules.d/99-ajazz-ak820.rules
+    file_info:
+      mode: 0644
+
+  - src: packaging/ak820-webdriver.desktop
+    dst: /usr/share/applications/ak820-webdriver.desktop
+    file_info:
+      mode: 0644
+
+  - src: packaging/dist/icons/ak820-active.png
+    dst: /usr/share/icons/hicolor/64x64/apps/ak820-active.png
+    file_info:
+      mode: 0644
+
+  - src: packaging/dist/icons/ak820-inactive.png
+    dst: /usr/share/icons/hicolor/64x64/apps/ak820-inactive.png
+    file_info:
+      mode: 0644
+
+  - src: public/icon.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/ak820.svg
+    file_info:
+      mode: 0644
+
+  - src: public/icon-512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/ak820.png
+    file_info:
+      mode: 0644
+
+  - src: LICENSE
+    dst: /usr/share/licenses/ak820-tray/LICENSE
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  postremove: packaging/scripts/postremove.sh

@@ -1,0 +1,117 @@
+name: Build & Release Linux Tray Packages
+
+on:
+  push:
+    tags:
+      - "tray-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without prefix (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version and tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+            TAG="tray-v${VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#tray-v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build static web driver bundle
+        run: |
+          npm ci
+          npm run build
+
+      - name: Generate tray status icons
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pil
+          python3 packaging/build-icons.py public/icon-512.png packaging/dist/icons
+
+      - name: Install nFPM
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build RPM, DEB, and Arch Linux packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p packaging/dist/out
+          nfpm package -f packaging/nfpm.yaml -p rpm -t packaging/dist/out/
+          nfpm package -f packaging/nfpm.yaml -p deb -t packaging/dist/out/
+          nfpm package -f packaging/nfpm.yaml -p archlinux -t packaging/dist/out/
+          cd packaging/dist/out
+          sha256sum *.rpm *.deb *.pkg.tar.zst > SHA256SUMS.txt
+          ls -la
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          cat <<'EOF' > release-notes.md
+          ## AJAZZ AK820 Linux Tray Companion v__VERSION__
+
+          Native Linux packages bundling the low-CPU GTK/AppIndicator tray companion, direct `hidraw` driver, udev rules, systemd user units, translations (`EN`, `DE`, `ES`, `FR`), and the pre-built local web driver (no Podman, Docker, or Node.js required).
+
+          ### Install
+
+          **Fedora / openSUSE / RHEL (`.rpm`):**
+          ```bash
+          sudo dnf install ./ak820-tray-*.noarch.rpm
+          ```
+
+          **Ubuntu / Debian / Mint (`.deb`):**
+          ```bash
+          sudo apt install ./ak820-tray_*_all.deb
+          ```
+
+          **Arch Linux / CachyOS / EndeavourOS (`.pkg.tar.zst`):**
+          ```bash
+          sudo pacman -U ./ak820-tray-*.pkg.tar.zst
+          ```
+
+          ### Enable for your user
+
+          ```bash
+          systemctl --user daemon-reload
+          systemctl --user enable --now ak820-tray.service
+          ```
+
+          Open **Web Driver** directly from the tray menu (it starts `ak820-webdriver.service` on demand at `http://localhost:5180`).
+          EOF
+          sed -i "s/__VERSION__/${VERSION}/g" release-notes.md
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" packaging/dist/out/* --clobber
+            gh release edit "${TAG}" --notes-file release-notes.md
+          else
+            gh release create "${TAG}" packaging/dist/out/* \
+              --title "AK820 Linux Tray v${VERSION}" \
+              --notes-file release-notes.md
+          fi

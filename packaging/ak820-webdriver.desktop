@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=AJAZZ AK820 Web Driver
+Comment=WebHID Driver for AJAZZ AK820 Mechanical Keyboard
+Exec=xdg-open http://localhost:5180
+Icon=ak820
+Terminal=false
+Categories=Utility;Settings;HardwareSettings;
