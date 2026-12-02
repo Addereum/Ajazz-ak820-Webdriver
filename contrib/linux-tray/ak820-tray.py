@@ -8,11 +8,16 @@ Features:
   Win-Lock, WASD/Arrow swap, USB polling rate) without blocking WebHID.
 - Automatic game profile switching via arRPC (ws://127.0.0.1:1337),
   Steam AppIDs, and local Linux process matching.
-- On-demand management of the optional local Podman/systemd web driver service.
+- On-demand management of the optional local web driver service
+  (Podman Quadlet, Docker, or native static server).
+- Community-translatable UI via JSON locale files (default: English,
+  auto-detects system locale, live language switching from the tray).
 """
 
 import asyncio
+import glob
 import json
+import locale
 import os
 import shutil
 import signal
@@ -36,10 +41,12 @@ except ValueError:
 
 from gi.repository import GLib, Gtk
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
 from ak820_hid import (
     AK820Device,
     MODES,
+    MODE_CUSTOM,
     MODE_NAMES,
     MODE_STATIC,
     PID_DEFAULT,
@@ -56,7 +63,64 @@ ICON_INACTIVE = "ak820-inactive"
 CONFIG_DIR = os.path.expanduser("~/.config/ak820")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
+LOCALE_SEARCH_DIRS = [
+    os.path.join(SCRIPT_DIR, "locales"),
+    os.path.expanduser("~/.local/share/ak820-tray/locales"),
+    os.path.join(CONFIG_DIR, "locales"),
+]
+
+# Minimal built-in English fallback if locales/en.json is missing
+FALLBACK_STRINGS: Dict[str, str] = {
+    "_name": "English",
+    "status.kb_checking": "AK820: Checking keyboard...",
+    "status.kb_connected": "AK820: Connected",
+    "status.kb_disconnected": "AK820: Disconnected",
+    "status.kb_summary": "AK820: {mode} • {brightness}%{profile}",
+    "status.auto_connecting": "Auto-Profiles: Connecting...",
+    "status.auto_active": "Auto-Profile: {game} → {profile}",
+    "status.arrpc_game": "arRPC: {game} ({state})",
+    "status.steam_game": "Steam AppID {appid} ({state})",
+    "status.arrpc_offline": "arRPC: Offline • Process scan active",
+    "status.arrpc_idle": "arRPC: Connected (Idle)",
+    "status.paused": "paused",
+    "status.no_rule": "no rule",
+    "status.web_checking": "Web Service: Checking...",
+    "status.web_running": "Web Service: ● Running ({port})",
+    "status.web_stopped": "Web Service: ○ Stopped",
+    "status.web_starting": "Web Service: Starting...",
+    "status.web_stopping": "Web Service: Stopping...",
+    "status.web_restarting": "Web Service: Restarting...",
+    "menu.profiles": "Profiles",
+    "menu.open_config": "Open Config (config.json)",
+    "menu.reload_config": "Reload Config",
+    "menu.auto_profiles": "Auto Game Profiles (arRPC / Steam)",
+    "menu.lighting": "Lighting",
+    "menu.brightness": "Brightness",
+    "menu.brightness_off": "0 — Off",
+    "menu.quick_color": "Quick Color (Static)",
+    "menu.toggle_rainbow": "Toggle Rainbow Mode",
+    "menu.effect": "Effect",
+    "menu.hardware": "Hardware Options",
+    "menu.win_lock": "Windows Key Lock (Win-Lock)",
+    "menu.wasd_swap": "Swap WASD ↔ Arrow Keys",
+    "menu.polling_rate": "USB Polling Rate",
+    "menu.refresh_kb": "Refresh Keyboard State",
+    "menu.language": "Language",
+    "menu.language_auto": "Auto (System)",
+    "menu.open_web": "Open Web Driver",
+    "menu.web_service": "Web Service",
+    "menu.service_start": "Start Service",
+    "menu.service_stop": "Stop Service",
+    "menu.service_restart": "Restart Service",
+    "menu.quit": "Quit Tray",
+    "mode.static": "Normal (Static)",
+    "mode.custom": "Custom (Per-Key)",
+    "icon.running": "AK820 Web Service running",
+    "icon.stopped": "AK820 Web Service stopped",
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "language": "auto",
     "device": {
         "vid": "0x320f",
         "pid": "0x505b",
@@ -118,8 +182,88 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+class I18n:
+    """Loads JSON translation files from locales/ with automatic fallback to English."""
+
+    def __init__(self) -> None:
+        self.catalogs: Dict[str, Dict[str, str]] = {"en": dict(FALLBACK_STRINGS)}
+        self.active_lang: str = "en"
+        self.reload()
+
+    def reload(self) -> None:
+        self.catalogs = {"en": dict(FALLBACK_STRINGS)}
+        for directory in LOCALE_SEARCH_DIRS:
+            if not os.path.isdir(directory):
+                continue
+            for path in sorted(glob.glob(os.path.join(directory, "*.json"))):
+                code = os.path.splitext(os.path.basename(path))[0].lower()
+                if not code:
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        base = self.catalogs.get(code, {})
+                        for k, v in data.items():
+                            if isinstance(k, str) and isinstance(v, str):
+                                base[k] = v
+                        self.catalogs[code] = base
+                except Exception as exc:
+                    print(f"[ak820-tray] Failed to load locale {path}: {exc}", flush=True)
+
+    @staticmethod
+    def detect_system_lang() -> str:
+        for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+            val = os.environ.get(env_key, "").strip()
+            if val and val.upper() not in ("C", "POSIX"):
+                return val.split(".")[0].split("_")[0].split("-")[0].lower()
+        try:
+            loc = locale.getlocale()[0]
+            if loc:
+                return loc.split("_")[0].split("-")[0].lower()
+        except Exception:
+            pass
+        return "en"
+
+    def set_language(self, setting: str) -> str:
+        code = (setting or "auto").strip().lower()
+        if code == "auto":
+            detected = self.detect_system_lang()
+            self.active_lang = detected if detected in self.catalogs else "en"
+        elif code in self.catalogs:
+            self.active_lang = code
+        else:
+            self.active_lang = "en"
+        return self.active_lang
+
+    def available_languages(self) -> List[Tuple[str, str]]:
+        items: List[Tuple[str, str]] = []
+        for code in sorted(self.catalogs.keys()):
+            name = self.catalogs[code].get("_name", code.upper())
+            items.append((code, name))
+        # Always list English first for quick orientation
+        items.sort(key=lambda pair: (0 if pair[0] == "en" else 1, pair[1].lower()))
+        return items
+
+    def t(self, key: str, default: Optional[str] = None, **kwargs: Any) -> str:
+        en_cat = self.catalogs.get("en", FALLBACK_STRINGS)
+        cur_cat = self.catalogs.get(self.active_lang, en_cat)
+        template = cur_cat.get(key) or en_cat.get(key) or (default if default is not None else key)
+        if not kwargs:
+            return template
+        try:
+            return template.format(**kwargs)
+        except Exception:
+            fallback = en_cat.get(key, template)
+            try:
+                return fallback.format(**kwargs)
+            except Exception:
+                return fallback
+
+
 class AK820Tray:
     def __init__(self) -> None:
+        self.i18n = I18n()
         self.config: Dict[str, Any] = {}
         self.device = AK820Device()
         self.load_config()
@@ -157,6 +301,7 @@ class AK820Tray:
         self.brightness_items: Dict[int, Gtk.MenuItem] = {}
         self.mode_items: Dict[int, Gtk.MenuItem] = {}
         self.polling_items: Dict[int, Gtk.MenuItem] = {}
+        self.language_items: Dict[str, Gtk.MenuItem] = {}
         self.build_menu()
         self.indicator.set_menu(self.menu)
 
@@ -167,6 +312,16 @@ class AK820Tray:
         # Background arRPC listener thread
         self.arrpc_thread = threading.Thread(target=self._run_arrpc_loop, daemon=True)
         self.arrpc_thread.start()
+
+    def t(self, key: str, default: Optional[str] = None, **kwargs: Any) -> str:
+        return self.i18n.t(key, default=default, **kwargs)
+
+    def mode_label(self, mode_id: int) -> str:
+        if mode_id == MODE_STATIC:
+            return self.t("mode.static")
+        if mode_id == MODE_CUSTOM:
+            return self.t("mode.custom")
+        return MODE_NAMES.get(mode_id, f"Mode {mode_id}")
 
     # ------------------------------------------------------------------
     # Configuration helpers
@@ -187,6 +342,9 @@ class AK820Tray:
             if not self.config:
                 self.config = json.loads(json.dumps(DEFAULT_CONFIG))
 
+        self.i18n.reload()
+        self.i18n.set_language(self.language_setting)
+
         dev_cfg = self.config.get("device", {})
         vid = parse_usb_id(dev_cfg.get("vid"), VID_DEFAULT)
         pid = parse_usb_id(dev_cfg.get("pid"), PID_DEFAULT)
@@ -196,9 +354,13 @@ class AK820Tray:
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2)
+                json.dump(self.config, f, indent=2, ensure_ascii=False)
         except Exception as exc:
             print(f"[ak820-tray] Failed to save config: {exc}", flush=True)
+
+    @property
+    def language_setting(self) -> str:
+        return str(self.config.get("language", "auto")).strip().lower() or "auto"
 
     @property
     def web_url(self) -> str:
@@ -229,151 +391,174 @@ class AK820Tray:
     # Menu construction
     # ------------------------------------------------------------------
     def build_menu(self) -> None:
-        for child in self.menu.get_children():
-            self.menu.remove(child)
+        self._updating_ui = True
+        try:
+            for child in self.menu.get_children():
+                self.menu.remove(child)
 
-        # Status header
-        self.item_kb_status = Gtk.MenuItem(label="AK820: Checking keyboard...")
-        self.item_kb_status.set_sensitive(False)
-        self.menu.append(self.item_kb_status)
+            # Status header
+            self.item_kb_status = Gtk.MenuItem(label=self.t("status.kb_checking"))
+            self.item_kb_status.set_sensitive(False)
+            self.menu.append(self.item_kb_status)
 
-        self.item_arrpc_status = Gtk.MenuItem(label="Auto-Profiles: Connecting...")
-        self.item_arrpc_status.set_sensitive(False)
-        self.menu.append(self.item_arrpc_status)
+            self.item_arrpc_status = Gtk.MenuItem(label=self.t("status.auto_connecting"))
+            self.item_arrpc_status.set_sensitive(False)
+            self.menu.append(self.item_arrpc_status)
 
-        self.item_web_status = Gtk.MenuItem(label="Web Service: Checking...")
-        self.item_web_status.set_sensitive(False)
-        self.menu.append(self.item_web_status)
+            self.item_web_status = Gtk.MenuItem(label=self.t("status.web_checking"))
+            self.item_web_status.set_sensitive(False)
+            self.menu.append(self.item_web_status)
 
-        self.menu.append(Gtk.SeparatorMenuItem())
+            self.menu.append(Gtk.SeparatorMenuItem())
 
-        # Profiles & auto-switching
-        item_profiles = Gtk.MenuItem(label="Profiles")
-        self.profiles_submenu = Gtk.Menu()
-        self._populate_profiles_submenu()
-        item_profiles.set_submenu(self.profiles_submenu)
-        self.menu.append(item_profiles)
+            # Profiles & auto-switching
+            item_profiles = Gtk.MenuItem(label=self.t("menu.profiles"))
+            self.profiles_submenu = Gtk.Menu()
+            self._populate_profiles_submenu()
+            item_profiles.set_submenu(self.profiles_submenu)
+            self.menu.append(item_profiles)
 
-        self.item_arrpc_toggle = Gtk.CheckMenuItem(label="Auto Game Profiles (arRPC / Steam)")
-        self.item_arrpc_toggle.set_active(self.auto_profiles_enabled)
-        self.item_arrpc_toggle.connect("toggled", self.on_toggle_arrpc)
-        self.menu.append(self.item_arrpc_toggle)
+            self.item_arrpc_toggle = Gtk.CheckMenuItem(label=self.t("menu.auto_profiles"))
+            self.item_arrpc_toggle.set_active(self.auto_profiles_enabled)
+            self.item_arrpc_toggle.connect("toggled", self.on_toggle_arrpc)
+            self.menu.append(self.item_arrpc_toggle)
 
-        self.menu.append(Gtk.SeparatorMenuItem())
+            self.menu.append(Gtk.SeparatorMenuItem())
 
-        # Lighting quick controls
-        item_lighting = Gtk.MenuItem(label="Lighting")
-        lighting_submenu = Gtk.Menu()
+            # Lighting quick controls
+            item_lighting = Gtk.MenuItem(label=self.t("menu.lighting"))
+            lighting_submenu = Gtk.Menu()
 
-        item_bright = Gtk.MenuItem(label="Brightness")
-        bright_submenu = Gtk.Menu()
-        self.brightness_items.clear()
-        for level, label in (
-            (0, "0 — Off"),
-            (1, "1 — 25%"),
-            (2, "2 — 50%"),
-            (3, "3 — 75%"),
-            (4, "4 — 100%"),
-        ):
-            mi = Gtk.MenuItem(label=label)
-            mi.connect("activate", self.on_set_brightness, level)
-            bright_submenu.append(mi)
-            self.brightness_items[level] = mi
-        item_bright.set_submenu(bright_submenu)
-        lighting_submenu.append(item_bright)
+            item_bright = Gtk.MenuItem(label=self.t("menu.brightness"))
+            bright_submenu = Gtk.Menu()
+            self.brightness_items.clear()
+            for level in range(5):
+                label = self.t("menu.brightness_off") if level == 0 else f"{level} — {level * 25}%"
+                mi = Gtk.MenuItem(label=label)
+                mi.connect("activate", self.on_set_brightness, level)
+                bright_submenu.append(mi)
+                self.brightness_items[level] = mi
+            item_bright.set_submenu(bright_submenu)
+            lighting_submenu.append(item_bright)
 
-        item_colors = Gtk.MenuItem(label="Quick Color (Static)")
-        colors_submenu = Gtk.Menu()
-        for cname, chex in QUICK_COLORS:
-            mi = Gtk.MenuItem(label=f"{cname} ({chex})")
-            mi.connect("activate", self.on_set_color, chex)
-            colors_submenu.append(mi)
-        colors_submenu.append(Gtk.SeparatorMenuItem())
-        mi_rainbow = Gtk.MenuItem(label="Toggle Rainbow Mode")
-        mi_rainbow.connect("activate", self.on_toggle_rainbow)
-        colors_submenu.append(mi_rainbow)
-        item_colors.set_submenu(colors_submenu)
-        lighting_submenu.append(item_colors)
+            item_colors = Gtk.MenuItem(label=self.t("menu.quick_color"))
+            colors_submenu = Gtk.Menu()
+            for cname, chex in QUICK_COLORS:
+                loc_name = self.t(f"color.{cname.lower()}", default=cname)
+                mi = Gtk.MenuItem(label=f"{loc_name} ({chex})")
+                mi.connect("activate", self.on_set_color, chex)
+                colors_submenu.append(mi)
+            colors_submenu.append(Gtk.SeparatorMenuItem())
+            mi_rainbow = Gtk.MenuItem(label=self.t("menu.toggle_rainbow"))
+            mi_rainbow.connect("activate", self.on_toggle_rainbow)
+            colors_submenu.append(mi_rainbow)
+            item_colors.set_submenu(colors_submenu)
+            lighting_submenu.append(item_colors)
 
-        item_effects = Gtk.MenuItem(label="Effect")
-        effects_submenu = Gtk.Menu()
-        self.mode_items.clear()
-        for mid, mname in MODES:
-            mi = Gtk.MenuItem(label=mname)
-            mi.connect("activate", self.on_set_mode, mid)
-            effects_submenu.append(mi)
-            self.mode_items[mid] = mi
-        item_effects.set_submenu(effects_submenu)
-        lighting_submenu.append(item_effects)
+            item_effects = Gtk.MenuItem(label=self.t("menu.effect"))
+            effects_submenu = Gtk.Menu()
+            self.mode_items.clear()
+            for mid, _ in MODES:
+                mi = Gtk.MenuItem(label=self.mode_label(mid))
+                mi.connect("activate", self.on_set_mode, mid)
+                effects_submenu.append(mi)
+                self.mode_items[mid] = mi
+            item_effects.set_submenu(effects_submenu)
+            lighting_submenu.append(item_effects)
 
-        item_lighting.set_submenu(lighting_submenu)
-        self.menu.append(item_lighting)
+            item_lighting.set_submenu(lighting_submenu)
+            self.menu.append(item_lighting)
 
-        # Hardware options
-        item_hw = Gtk.MenuItem(label="Hardware Options")
-        hw_submenu = Gtk.Menu()
+            # Hardware options
+            item_hw = Gtk.MenuItem(label=self.t("menu.hardware"))
+            hw_submenu = Gtk.Menu()
 
-        self.item_win_lock = Gtk.CheckMenuItem(label="Windows Key Lock (Win-Lock)")
-        self.item_win_lock.connect("toggled", self.on_toggle_win_lock)
-        hw_submenu.append(self.item_win_lock)
+            self.item_win_lock = Gtk.CheckMenuItem(label=self.t("menu.win_lock"))
+            self.item_win_lock.connect("toggled", self.on_toggle_win_lock)
+            hw_submenu.append(self.item_win_lock)
 
-        self.item_wasd_swap = Gtk.CheckMenuItem(label="Swap WASD ↔ Arrow Keys")
-        self.item_wasd_swap.connect("toggled", self.on_toggle_wasd_swap)
-        hw_submenu.append(self.item_wasd_swap)
+            self.item_wasd_swap = Gtk.CheckMenuItem(label=self.t("menu.wasd_swap"))
+            self.item_wasd_swap.connect("toggled", self.on_toggle_wasd_swap)
+            hw_submenu.append(self.item_wasd_swap)
 
-        hw_submenu.append(Gtk.SeparatorMenuItem())
+            hw_submenu.append(Gtk.SeparatorMenuItem())
 
-        item_polling = Gtk.MenuItem(label="USB Polling Rate")
-        polling_submenu = Gtk.Menu()
-        self.polling_items.clear()
-        for pid, plabel in POLLING_RATES:
-            mi = Gtk.MenuItem(label=plabel)
-            mi.connect("activate", self.on_set_polling, pid)
-            polling_submenu.append(mi)
-            self.polling_items[pid] = mi
-        item_polling.set_submenu(polling_submenu)
-        hw_submenu.append(item_polling)
+            item_polling = Gtk.MenuItem(label=self.t("menu.polling_rate"))
+            polling_submenu = Gtk.Menu()
+            self.polling_items.clear()
+            for pid, plabel in POLLING_RATES:
+                mi = Gtk.MenuItem(label=plabel)
+                mi.connect("activate", self.on_set_polling, pid)
+                polling_submenu.append(mi)
+                self.polling_items[pid] = mi
+            item_polling.set_submenu(polling_submenu)
+            hw_submenu.append(item_polling)
 
-        hw_submenu.append(Gtk.SeparatorMenuItem())
-        item_sync_kb = Gtk.MenuItem(label="Refresh Keyboard State")
-        item_sync_kb.connect("activate", self.on_refresh_keyboard)
-        hw_submenu.append(item_sync_kb)
+            hw_submenu.append(Gtk.SeparatorMenuItem())
+            item_sync_kb = Gtk.MenuItem(label=self.t("menu.refresh_kb"))
+            item_sync_kb.connect("activate", self.on_refresh_keyboard)
+            hw_submenu.append(item_sync_kb)
 
-        item_hw.set_submenu(hw_submenu)
-        self.menu.append(item_hw)
+            item_hw.set_submenu(hw_submenu)
+            self.menu.append(item_hw)
 
-        self.menu.append(Gtk.SeparatorMenuItem())
+            # Language selector
+            item_lang = Gtk.MenuItem(label=self.t("menu.language"))
+            lang_submenu = Gtk.Menu()
+            self.language_items.clear()
+            cur_setting = self.language_setting
 
-        # Local Web Driver controls
-        self.item_open = Gtk.MenuItem(label="Open Web Driver")
-        self.item_open.connect("activate", self.on_open_web)
-        self.menu.append(self.item_open)
+            auto_prefix = "● " if cur_setting == "auto" else "   "
+            mi_auto = Gtk.MenuItem(label=f"{auto_prefix}{self.t('menu.language_auto')}")
+            mi_auto.connect("activate", self.on_select_language, "auto")
+            lang_submenu.append(mi_auto)
+            self.language_items["auto"] = mi_auto
 
-        item_service = Gtk.MenuItem(label="Web Service")
-        service_submenu = Gtk.Menu()
+            lang_submenu.append(Gtk.SeparatorMenuItem())
+            for code, display_name in self.i18n.available_languages():
+                prefix = "● " if cur_setting == code else "   "
+                mi = Gtk.MenuItem(label=f"{prefix}{display_name} ({code})")
+                mi.connect("activate", self.on_select_language, code)
+                lang_submenu.append(mi)
+                self.language_items[code] = mi
 
-        self.item_start = Gtk.MenuItem(label="Start Service")
-        self.item_start.connect("activate", self.on_start_service)
-        service_submenu.append(self.item_start)
+            item_lang.set_submenu(lang_submenu)
+            self.menu.append(item_lang)
 
-        self.item_stop = Gtk.MenuItem(label="Stop Service")
-        self.item_stop.connect("activate", self.on_stop_service)
-        service_submenu.append(self.item_stop)
+            self.menu.append(Gtk.SeparatorMenuItem())
 
-        self.item_restart = Gtk.MenuItem(label="Restart Service")
-        self.item_restart.connect("activate", self.on_restart_service)
-        service_submenu.append(self.item_restart)
+            # Local Web Driver controls
+            self.item_open = Gtk.MenuItem(label=self.t("menu.open_web"))
+            self.item_open.connect("activate", self.on_open_web)
+            self.menu.append(self.item_open)
 
-        item_service.set_submenu(service_submenu)
-        self.menu.append(item_service)
+            item_service = Gtk.MenuItem(label=self.t("menu.web_service"))
+            service_submenu = Gtk.Menu()
 
-        self.menu.append(Gtk.SeparatorMenuItem())
+            self.item_start = Gtk.MenuItem(label=self.t("menu.service_start"))
+            self.item_start.connect("activate", self.on_start_service)
+            service_submenu.append(self.item_start)
 
-        item_quit = Gtk.MenuItem(label="Quit Tray")
-        item_quit.connect("activate", self.on_quit)
-        self.menu.append(item_quit)
+            self.item_stop = Gtk.MenuItem(label=self.t("menu.service_stop"))
+            self.item_stop.connect("activate", self.on_stop_service)
+            service_submenu.append(self.item_stop)
 
-        self.menu.show_all()
+            self.item_restart = Gtk.MenuItem(label=self.t("menu.service_restart"))
+            self.item_restart.connect("activate", self.on_restart_service)
+            service_submenu.append(self.item_restart)
+
+            item_service.set_submenu(service_submenu)
+            self.menu.append(item_service)
+
+            self.menu.append(Gtk.SeparatorMenuItem())
+
+            item_quit = Gtk.MenuItem(label=self.t("menu.quit"))
+            item_quit.connect("activate", self.on_quit)
+            self.menu.append(item_quit)
+
+            self.menu.show_all()
+        finally:
+            self._updating_ui = False
 
     def _populate_profiles_submenu(self) -> None:
         for child in self.profiles_submenu.get_children():
@@ -390,11 +575,11 @@ class AK820Tray:
 
         self.profiles_submenu.append(Gtk.SeparatorMenuItem())
 
-        mi_edit = Gtk.MenuItem(label="Open Config (config.json)")
+        mi_edit = Gtk.MenuItem(label=self.t("menu.open_config"))
         mi_edit.connect("activate", self.on_open_config)
         self.profiles_submenu.append(mi_edit)
 
-        mi_reload = Gtk.MenuItem(label="Reload Config")
+        mi_reload = Gtk.MenuItem(label=self.t("menu.reload_config"))
         mi_reload.connect("activate", self.on_reload_config)
         self.profiles_submenu.append(mi_reload)
 
@@ -486,23 +671,25 @@ class AK820Tray:
         try:
             _, port = self.web_host_port
             if self.service_active:
-                self.indicator.set_icon_full(ICON_ACTIVE, "AK820 Web Service running")
-                self.item_web_status.set_label(f"Web Service: ● Running ({port})")
+                self.indicator.set_icon_full(ICON_ACTIVE, self.t("icon.running"))
+                self.item_web_status.set_label(self.t("status.web_running", port=port))
                 self.item_start.set_sensitive(False)
                 self.item_stop.set_sensitive(True)
                 self.item_restart.set_sensitive(True)
             else:
-                self.indicator.set_icon_full(ICON_INACTIVE, "AK820 Web Service stopped")
-                self.item_web_status.set_label("Web Service: ○ Stopped")
+                self.indicator.set_icon_full(ICON_INACTIVE, self.t("icon.stopped"))
+                self.item_web_status.set_label(self.t("status.web_stopped"))
                 self.item_start.set_sensitive(True)
                 self.item_stop.set_sensitive(False)
                 self.item_restart.set_sensitive(False)
 
             if self.kb_path and self.kb_state:
                 b_pct = self.kb_state["brightness"] * 25
-                mname = self.kb_state["mode_name"]
+                mname = self.mode_label(self.kb_state["mode"])
                 prof_str = f" [{self.active_profile_name}]" if self.active_profile_name else ""
-                self.item_kb_status.set_label(f"AK820: {mname} • {b_pct}%{prof_str}")
+                self.item_kb_status.set_label(
+                    self.t("status.kb_summary", mode=mname, brightness=b_pct, profile=prof_str)
+                )
 
                 self.item_win_lock.set_sensitive(True)
                 self.item_wasd_swap.set_sensitive(True)
@@ -512,13 +699,13 @@ class AK820Tray:
                 cur_b = self.kb_state["brightness"]
                 for level, mi in self.brightness_items.items():
                     mark = "● " if level == cur_b else "   "
-                    label_base = "0 — Off" if level == 0 else f"{level} — {level * 25}%"
+                    label_base = self.t("menu.brightness_off") if level == 0 else f"{level} — {level * 25}%"
                     mi.set_label(f"{mark}{label_base}")
 
                 cur_m = self.kb_state["mode"]
                 for mid, mi in self.mode_items.items():
                     mark = "● " if mid == cur_m else "   "
-                    mi.set_label(f"{mark}{MODE_NAMES.get(mid, str(mid))}")
+                    mi.set_label(f"{mark}{self.mode_label(mid)}")
 
                 cur_p = self.kb_state["polling_rate"]
                 for pid, plabel in POLLING_RATES:
@@ -527,9 +714,9 @@ class AK820Tray:
                         mark = "● " if pid == cur_p else "   "
                         mi.set_label(f"{mark}{plabel}")
             elif self.kb_path:
-                self.item_kb_status.set_label("AK820: Connected")
+                self.item_kb_status.set_label(self.t("status.kb_connected"))
             else:
-                self.item_kb_status.set_label("AK820: Disconnected")
+                self.item_kb_status.set_label(self.t("status.kb_disconnected"))
                 self.item_win_lock.set_sensitive(False)
                 self.item_wasd_swap.set_sensitive(False)
 
@@ -540,18 +727,22 @@ class AK820Tray:
             if self.auto_profiles_enabled and self.matched_profile:
                 game_txt = self.matched_game or "Game"
                 self.item_arrpc_status.set_label(
-                    f"Auto-Profile: {game_txt} → {self.matched_profile}"
+                    self.t("status.auto_active", game=game_txt, profile=self.matched_profile)
                 )
             elif active_names:
-                suffix = "(paused)" if not self.auto_profiles_enabled else "(no rule)"
-                self.item_arrpc_status.set_label(f"arRPC: {active_names[0]} {suffix}")
+                state_lbl = self.t("status.paused") if not self.auto_profiles_enabled else self.t("status.no_rule")
+                self.item_arrpc_status.set_label(
+                    self.t("status.arrpc_game", game=active_names[0], state=state_lbl)
+                )
             elif steam_ids:
-                suffix = "(paused)" if not self.auto_profiles_enabled else "(no rule)"
-                self.item_arrpc_status.set_label(f"Steam AppID {steam_ids[0]} {suffix}")
+                state_lbl = self.t("status.paused") if not self.auto_profiles_enabled else self.t("status.no_rule")
+                self.item_arrpc_status.set_label(
+                    self.t("status.steam_game", appid=steam_ids[0], state=state_lbl)
+                )
             elif not self.arrpc_connected:
-                self.item_arrpc_status.set_label("arRPC: Offline • Process scan active")
+                self.item_arrpc_status.set_label(self.t("status.arrpc_offline"))
             else:
-                self.item_arrpc_status.set_label("arRPC: Connected (Idle)")
+                self.item_arrpc_status.set_label(self.t("status.arrpc_idle"))
 
             for name, mi in self.profile_menu_items.items():
                 prefix = "● " if name == self.active_profile_name else "   "
@@ -645,8 +836,19 @@ class AK820Tray:
         threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------------------------------------------------
-    # Config & auto-profile toggle
+    # Config, language & auto-profile toggle
     # ------------------------------------------------------------------
+    def on_select_language(self, _, lang_code: str) -> None:
+        if self._updating_ui:
+            return
+        self.config["language"] = lang_code
+        self.save_config()
+        self.i18n.reload()
+        self.i18n.set_language(lang_code)
+        self.build_menu()
+        self.indicator.set_menu(self.menu)
+        self._refresh_ui()
+
     def on_toggle_arrpc(self, widget: Gtk.CheckMenuItem) -> None:
         if self._updating_ui:
             return
@@ -667,7 +869,8 @@ class AK820Tray:
 
     def on_reload_config(self, _) -> None:
         self.load_config()
-        self._populate_profiles_submenu()
+        self.build_menu()
+        self.indicator.set_menu(self.menu)
         self._refresh_ui()
         threading.Thread(target=self._evaluate_rules, daemon=True).start()
 
@@ -855,17 +1058,17 @@ class AK820Tray:
         threading.Thread(target=worker, daemon=True).start()
 
     def on_start_service(self, _) -> None:
-        self.item_web_status.set_label("Web Service: Starting...")
+        self.item_web_status.set_label(self.t("status.web_starting"))
         self.item_start.set_sensitive(False)
         self._run_service_cmd("start")
 
     def on_stop_service(self, _) -> None:
-        self.item_web_status.set_label("Web Service: Stopping...")
+        self.item_web_status.set_label(self.t("status.web_stopping"))
         self.item_stop.set_sensitive(False)
         self._run_service_cmd("stop")
 
     def on_restart_service(self, _) -> None:
-        self.item_web_status.set_label("Web Service: Restarting...")
+        self.item_web_status.set_label(self.t("status.web_restarting"))
         self._run_service_cmd("restart")
 
     def on_quit(self, _) -> None:

@@ -247,10 +247,11 @@ except ValueError:
     exit 1
   }
 
-  echo "==> Installing tray scripts to ~/.local/bin/..."
-  mkdir -p "${HOME}/.local/bin"
+  echo "==> Installing tray scripts and locale files..."
+  mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/ak820-tray/locales"
   install -m 0755 "${SCRIPT_DIR}/ak820_hid.py" "${HOME}/.local/bin/ak820_hid.py"
   install -m 0755 "${SCRIPT_DIR}/ak820-tray.py" "${HOME}/.local/bin/ak820-tray.py"
+  cp -f "${SCRIPT_DIR}"/locales/*.json "${HOME}/.local/share/ak820-tray/locales/"
 
   echo "==> Installing hicolor tray icons..."
   ICON_DIR="${HOME}/.local/share/icons/hicolor/64x64/apps"

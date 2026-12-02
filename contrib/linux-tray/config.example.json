@@ -1,4 +1,5 @@
 {
+  "language": "auto",
   "device": {
     "vid": "0x320f",
     "pid": "0x505b"

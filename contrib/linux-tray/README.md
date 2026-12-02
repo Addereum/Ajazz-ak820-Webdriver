@@ -22,6 +22,11 @@ Runs completely isolated from the browser app without modifying any web applicat
   - **Native** (no container engine required — builds `dist/` with Node.js and serves it via `python3 -m http.server`)
   - Always registered as `ak820-webdriver.service` (`systemd --user`) and started on demand from the tray
 
+- **Multilingual UI (`locales/*.json`)**:
+  - Ships with **English** (default/fallback), **Deutsch**, **Español**, and **Français**
+  - Automatically detects the system locale (`"language": "auto"`) and supports live language switching from the tray menu
+  - Community translations require no Python code changes — just drop a new `<lang>.json` file into `locales/` (or `~/.config/ak820/locales/`)
+
 ## Dependencies
 
 Pick **one** runtime for the optional local web driver (**Podman**, **Docker**, or **Node.js ≥ 18**), plus the Python/GTK tray bindings:
@@ -106,6 +111,12 @@ Example:
 When an unmatched game is running, the tray status line shows the detected arRPC name or Steam AppID so you can copy it straight into `config.json`.
 
 > **Tip for arRPC + native Linux games (e.g. CS2):** Discord's `detectable.json` shipped with arRPC often lists only Windows `.exe` binaries (e.g. `win64/cs2.exe`). The tray's `steam_appid` and `process` rules work regardless of arRPC's database.
+
+## Contributing Translations
+
+1. Copy `contrib/linux-tray/locales/en.json` to `contrib/linux-tray/locales/<lang>.json` (e.g. `pl.json` or `pt.json`).
+2. Translate the values (keep placeholders like `{port}`, `{mode}`, `{game}` intact) and set `"_name"` to the native language name.
+3. Reload config or restart the tray — the new language appears automatically under **Language**. Missing keys fall back to English.
 
 ## Service Management
 
