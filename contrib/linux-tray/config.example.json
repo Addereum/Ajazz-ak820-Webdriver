@@ -1,0 +1,86 @@
+{
+  "device": {
+    "vid": "0x320f",
+    "pid": "0x505b"
+  },
+  "web": {
+    "url": "http://localhost:5180",
+    "service_name": "ak820-webdriver.service",
+    "auto_start": true
+  },
+  "arrpc": {
+    "enabled": true,
+    "ws_url": "ws://127.0.0.1:1337",
+    "return_to": "previous",
+    "_note": "return_to can be 'previous' (restore pre-game keyboard state) or a profile name (e.g. 'Desktop'). Rules support: match (arRPC name/details or '*'), application_id (Discord App ID), steam_appid (Steam AppID), and process (Linux cmdline substring)."
+  },
+  "profiles": {
+    "Desktop": {
+      "mode": "Roll",
+      "color": "#FF0000",
+      "brightness": 4,
+      "speed": 3,
+      "rainbow": false,
+      "win_lock": false,
+      "wasd_swap": false,
+      "polling_rate": 0
+    },
+    "Gaming (Red + WinLock)": {
+      "mode": "Normal",
+      "color": "#FF0000",
+      "brightness": 4,
+      "rainbow": false,
+      "win_lock": true,
+      "wasd_swap": false,
+      "polling_rate": 0
+    },
+    "Competitive (Cyan + WinLock)": {
+      "mode": "Normal",
+      "color": "#0099FF",
+      "brightness": 4,
+      "rainbow": false,
+      "win_lock": true,
+      "wasd_swap": false,
+      "polling_rate": 0
+    },
+    "Chill (Breath)": {
+      "mode": "Breath",
+      "color": "#5E01D2",
+      "brightness": 2,
+      "speed": 3,
+      "rainbow": true,
+      "win_lock": false,
+      "wasd_swap": false
+    },
+    "Night / Off": {
+      "brightness": 0,
+      "win_lock": false
+    }
+  },
+  "rules": [
+    {
+      "name": "Counter-Strike 2",
+      "match": "Counter-Strike",
+      "application_id": "1158877933042143272",
+      "steam_appid": 730,
+      "process": "linuxsteamrt64/cs2",
+      "profile": "Competitive (Cyan + WinLock)"
+    },
+    {
+      "name": "Minecraft",
+      "match": "Minecraft",
+      "profile": "Gaming (Red + WinLock)"
+    },
+    {
+      "name": "Lunar Client",
+      "match": "Lunar Client",
+      "process": "lunarclient",
+      "profile": "Gaming (Red + WinLock)"
+    },
+    {
+      "name": "VALORANT",
+      "match": "VALORANT",
+      "profile": "Competitive (Cyan + WinLock)"
+    }
+  ]
+}

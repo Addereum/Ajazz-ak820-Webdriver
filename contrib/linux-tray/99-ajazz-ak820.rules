@@ -1,0 +1,10 @@
+# Grant the active desktop session user hidraw read/write access to the AJAZZ AK820
+# Install:
+#   sudo cp 99-ajazz-ak820.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# EVision family (AK820 wired, verified)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="505b", TAG+="uaccess"
+
+# Sonix / Microdia family (AK820 Pro / best-effort)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="1007", TAG+="uaccess"

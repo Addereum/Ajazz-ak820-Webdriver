@@ -1,0 +1,878 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""
+Linux desktop system-tray companion for the AJAZZ AK820 Web Driver.
+
+Features:
+- Direct Linux hidraw quick controls (lighting modes, colors, brightness,
+  Win-Lock, WASD/Arrow swap, USB polling rate) without blocking WebHID.
+- Automatic game profile switching via arRPC (ws://127.0.0.1:1337),
+  Steam AppIDs, and local Linux process matching.
+- On-demand management of the optional local Podman/systemd web driver service.
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator
+except ValueError:
+    gi.require_version("AppIndicator3", "0.1")
+    from gi.repository import AppIndicator3 as AppIndicator
+
+from gi.repository import GLib, Gtk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ak820_hid import (
+    AK820Device,
+    MODES,
+    MODE_NAMES,
+    MODE_STATIC,
+    PID_DEFAULT,
+    POLLING_RATES,
+    QUICK_COLORS,
+    VID_DEFAULT,
+    parse_usb_id,
+)
+
+ICON_THEME_PATH = os.path.expanduser("~/.local/share/icons")
+ICON_ACTIVE = "ak820-active"
+ICON_INACTIVE = "ak820-inactive"
+
+CONFIG_DIR = os.path.expanduser("~/.config/ak820")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "device": {
+        "vid": "0x320f",
+        "pid": "0x505b",
+    },
+    "web": {
+        "url": "http://localhost:5180",
+        "service_name": "ak820-webdriver.service",
+        "auto_start": True,
+    },
+    "arrpc": {
+        "enabled": True,
+        "ws_url": "ws://127.0.0.1:1337",
+        "return_to": "previous",
+    },
+    "profiles": {
+        "Desktop": {
+            "mode": "Roll",
+            "color": "#FF0000",
+            "brightness": 4,
+            "speed": 3,
+            "rainbow": False,
+            "win_lock": False,
+            "wasd_swap": False,
+            "polling_rate": 0,
+        },
+        "Gaming (Red + WinLock)": {
+            "mode": "Normal",
+            "color": "#FF0000",
+            "brightness": 4,
+            "rainbow": False,
+            "win_lock": True,
+            "wasd_swap": False,
+            "polling_rate": 0,
+        },
+        "Competitive (Cyan + WinLock)": {
+            "mode": "Normal",
+            "color": "#0099FF",
+            "brightness": 4,
+            "rainbow": False,
+            "win_lock": True,
+            "wasd_swap": False,
+            "polling_rate": 0,
+        },
+        "Chill (Breath)": {
+            "mode": "Breath",
+            "color": "#5E01D2",
+            "brightness": 2,
+            "speed": 3,
+            "rainbow": True,
+            "win_lock": False,
+            "wasd_swap": False,
+        },
+        "Night / Off": {
+            "brightness": 0,
+            "win_lock": False,
+        },
+    },
+    "rules": [],
+}
+
+
+class AK820Tray:
+    def __init__(self) -> None:
+        self.config: Dict[str, Any] = {}
+        self.device = AK820Device()
+        self.load_config()
+
+        # Live UI & hardware state
+        self._updating_ui = False
+        self.service_active = False
+        self.kb_path: Optional[str] = None
+        self.kb_state: Optional[Dict[str, Any]] = None
+        self.active_profile_name: Optional[str] = None
+
+        # arRPC & local process state
+        self.arrpc_connected = False
+        self.arrpc_activities: Dict[str, Dict[str, Any]] = {}
+        self.proc_cmdlines: List[str] = []
+        self.proc_steam_appids: Set[int] = set()
+        self.matched_profile: Optional[str] = None
+        self.matched_game: Optional[str] = None
+        self.pre_game_block: Optional[bytes] = None
+        self._state_lock = threading.Lock()
+        self._eval_lock = threading.Lock()
+
+        # AppIndicator setup
+        self.indicator = AppIndicator.Indicator.new(
+            "ak820-tray",
+            ICON_ACTIVE,
+            AppIndicator.IndicatorCategory.HARDWARE,
+        )
+        self.indicator.set_icon_theme_path(ICON_THEME_PATH)
+        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("AJAZZ AK820 Web Driver")
+
+        self.menu = Gtk.Menu()
+        self.profile_menu_items: Dict[str, Gtk.MenuItem] = {}
+        self.brightness_items: Dict[int, Gtk.MenuItem] = {}
+        self.mode_items: Dict[int, Gtk.MenuItem] = {}
+        self.polling_items: Dict[int, Gtk.MenuItem] = {}
+        self.build_menu()
+        self.indicator.set_menu(self.menu)
+
+        # Initial poll & periodic background check
+        self.poll_status()
+        GLib.timeout_add_seconds(3, self.poll_status)
+
+        # Background arRPC listener thread
+        self.arrpc_thread = threading.Thread(target=self._run_arrpc_loop, daemon=True)
+        self.arrpc_thread.start()
+
+    # ------------------------------------------------------------------
+    # Configuration helpers
+    # ------------------------------------------------------------------
+    def load_config(self) -> None:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        if not os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(DEFAULT_CONFIG, f, indent=2)
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Config root must be a JSON object")
+            self.config = data
+        except Exception as exc:
+            print(f"[ak820-tray] Failed to load {CONFIG_PATH}: {exc}", flush=True)
+            if not self.config:
+                self.config = json.loads(json.dumps(DEFAULT_CONFIG))
+
+        dev_cfg = self.config.get("device", {})
+        vid = parse_usb_id(dev_cfg.get("vid"), VID_DEFAULT)
+        pid = parse_usb_id(dev_cfg.get("pid"), PID_DEFAULT)
+        self.device.set_ids(vid, pid)
+
+    def save_config(self) -> None:
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(self.config, f, indent=2)
+        except Exception as exc:
+            print(f"[ak820-tray] Failed to save config: {exc}", flush=True)
+
+    @property
+    def web_url(self) -> str:
+        return str(self.config.get("web", {}).get("url", "http://localhost:5180"))
+
+    @property
+    def web_service_name(self) -> str:
+        return str(self.config.get("web", {}).get("service_name", "ak820-webdriver.service"))
+
+    @property
+    def web_auto_start(self) -> bool:
+        return bool(self.config.get("web", {}).get("auto_start", True))
+
+    @property
+    def web_host_port(self) -> Tuple[str, int]:
+        parsed = urlparse(self.web_url)
+        host = parsed.hostname or "127.0.0.1"
+        if host == "localhost":
+            host = "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return host, port
+
+    @property
+    def auto_profiles_enabled(self) -> bool:
+        return bool(self.config.get("arrpc", {}).get("enabled", True))
+
+    # ------------------------------------------------------------------
+    # Menu construction
+    # ------------------------------------------------------------------
+    def build_menu(self) -> None:
+        for child in self.menu.get_children():
+            self.menu.remove(child)
+
+        # Status header
+        self.item_kb_status = Gtk.MenuItem(label="AK820: Checking keyboard...")
+        self.item_kb_status.set_sensitive(False)
+        self.menu.append(self.item_kb_status)
+
+        self.item_arrpc_status = Gtk.MenuItem(label="Auto-Profiles: Connecting...")
+        self.item_arrpc_status.set_sensitive(False)
+        self.menu.append(self.item_arrpc_status)
+
+        self.item_web_status = Gtk.MenuItem(label="Web Service: Checking...")
+        self.item_web_status.set_sensitive(False)
+        self.menu.append(self.item_web_status)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Profiles & auto-switching
+        item_profiles = Gtk.MenuItem(label="Profiles")
+        self.profiles_submenu = Gtk.Menu()
+        self._populate_profiles_submenu()
+        item_profiles.set_submenu(self.profiles_submenu)
+        self.menu.append(item_profiles)
+
+        self.item_arrpc_toggle = Gtk.CheckMenuItem(label="Auto Game Profiles (arRPC / Steam)")
+        self.item_arrpc_toggle.set_active(self.auto_profiles_enabled)
+        self.item_arrpc_toggle.connect("toggled", self.on_toggle_arrpc)
+        self.menu.append(self.item_arrpc_toggle)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Lighting quick controls
+        item_lighting = Gtk.MenuItem(label="Lighting")
+        lighting_submenu = Gtk.Menu()
+
+        item_bright = Gtk.MenuItem(label="Brightness")
+        bright_submenu = Gtk.Menu()
+        self.brightness_items.clear()
+        for level, label in (
+            (0, "0 — Off"),
+            (1, "1 — 25%"),
+            (2, "2 — 50%"),
+            (3, "3 — 75%"),
+            (4, "4 — 100%"),
+        ):
+            mi = Gtk.MenuItem(label=label)
+            mi.connect("activate", self.on_set_brightness, level)
+            bright_submenu.append(mi)
+            self.brightness_items[level] = mi
+        item_bright.set_submenu(bright_submenu)
+        lighting_submenu.append(item_bright)
+
+        item_colors = Gtk.MenuItem(label="Quick Color (Static)")
+        colors_submenu = Gtk.Menu()
+        for cname, chex in QUICK_COLORS:
+            mi = Gtk.MenuItem(label=f"{cname} ({chex})")
+            mi.connect("activate", self.on_set_color, chex)
+            colors_submenu.append(mi)
+        colors_submenu.append(Gtk.SeparatorMenuItem())
+        mi_rainbow = Gtk.MenuItem(label="Toggle Rainbow Mode")
+        mi_rainbow.connect("activate", self.on_toggle_rainbow)
+        colors_submenu.append(mi_rainbow)
+        item_colors.set_submenu(colors_submenu)
+        lighting_submenu.append(item_colors)
+
+        item_effects = Gtk.MenuItem(label="Effect")
+        effects_submenu = Gtk.Menu()
+        self.mode_items.clear()
+        for mid, mname in MODES:
+            mi = Gtk.MenuItem(label=mname)
+            mi.connect("activate", self.on_set_mode, mid)
+            effects_submenu.append(mi)
+            self.mode_items[mid] = mi
+        item_effects.set_submenu(effects_submenu)
+        lighting_submenu.append(item_effects)
+
+        item_lighting.set_submenu(lighting_submenu)
+        self.menu.append(item_lighting)
+
+        # Hardware options
+        item_hw = Gtk.MenuItem(label="Hardware Options")
+        hw_submenu = Gtk.Menu()
+
+        self.item_win_lock = Gtk.CheckMenuItem(label="Windows Key Lock (Win-Lock)")
+        self.item_win_lock.connect("toggled", self.on_toggle_win_lock)
+        hw_submenu.append(self.item_win_lock)
+
+        self.item_wasd_swap = Gtk.CheckMenuItem(label="Swap WASD ↔ Arrow Keys")
+        self.item_wasd_swap.connect("toggled", self.on_toggle_wasd_swap)
+        hw_submenu.append(self.item_wasd_swap)
+
+        hw_submenu.append(Gtk.SeparatorMenuItem())
+
+        item_polling = Gtk.MenuItem(label="USB Polling Rate")
+        polling_submenu = Gtk.Menu()
+        self.polling_items.clear()
+        for pid, plabel in POLLING_RATES:
+            mi = Gtk.MenuItem(label=plabel)
+            mi.connect("activate", self.on_set_polling, pid)
+            polling_submenu.append(mi)
+            self.polling_items[pid] = mi
+        item_polling.set_submenu(polling_submenu)
+        hw_submenu.append(item_polling)
+
+        hw_submenu.append(Gtk.SeparatorMenuItem())
+        item_sync_kb = Gtk.MenuItem(label="Refresh Keyboard State")
+        item_sync_kb.connect("activate", self.on_refresh_keyboard)
+        hw_submenu.append(item_sync_kb)
+
+        item_hw.set_submenu(hw_submenu)
+        self.menu.append(item_hw)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Local Web Driver controls
+        self.item_open = Gtk.MenuItem(label="Open Web Driver")
+        self.item_open.connect("activate", self.on_open_web)
+        self.menu.append(self.item_open)
+
+        item_service = Gtk.MenuItem(label="Web Service")
+        service_submenu = Gtk.Menu()
+
+        self.item_start = Gtk.MenuItem(label="Start Service")
+        self.item_start.connect("activate", self.on_start_service)
+        service_submenu.append(self.item_start)
+
+        self.item_stop = Gtk.MenuItem(label="Stop Service")
+        self.item_stop.connect("activate", self.on_stop_service)
+        service_submenu.append(self.item_stop)
+
+        self.item_restart = Gtk.MenuItem(label="Restart Service")
+        self.item_restart.connect("activate", self.on_restart_service)
+        service_submenu.append(self.item_restart)
+
+        item_service.set_submenu(service_submenu)
+        self.menu.append(item_service)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        item_quit = Gtk.MenuItem(label="Quit Tray")
+        item_quit.connect("activate", self.on_quit)
+        self.menu.append(item_quit)
+
+        self.menu.show_all()
+
+    def _populate_profiles_submenu(self) -> None:
+        for child in self.profiles_submenu.get_children():
+            self.profiles_submenu.remove(child)
+        self.profile_menu_items.clear()
+
+        profiles = self.config.get("profiles", {})
+        for name in profiles.keys():
+            prefix = "● " if name == self.active_profile_name else "   "
+            mi = Gtk.MenuItem(label=f"{prefix}{name}")
+            mi.connect("activate", self.on_select_profile, name)
+            self.profiles_submenu.append(mi)
+            self.profile_menu_items[name] = mi
+
+        self.profiles_submenu.append(Gtk.SeparatorMenuItem())
+
+        mi_edit = Gtk.MenuItem(label="Open Config (config.json)")
+        mi_edit.connect("activate", self.on_open_config)
+        self.profiles_submenu.append(mi_edit)
+
+        mi_reload = Gtk.MenuItem(label="Reload Config")
+        mi_reload.connect("activate", self.on_reload_config)
+        self.profiles_submenu.append(mi_reload)
+
+        self.profiles_submenu.show_all()
+
+    # ------------------------------------------------------------------
+    # Status polling & UI updates
+    # ------------------------------------------------------------------
+    def is_service_active(self) -> bool:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "is-active", self.web_service_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=3,
+            )
+            return res.stdout.strip() == "active"
+        except Exception:
+            return False
+
+    def _scan_local_processes(self) -> Tuple[List[str], Set[int]]:
+        cmdlines: List[str] = []
+        steam_appids: Set[int] = set()
+        my_pid = str(os.getpid())
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit() or entry == my_pid:
+                    continue
+                try:
+                    with open(f"/proc/{entry}/cmdline", "rb") as f:
+                        raw = f.read()
+                    if not raw:
+                        continue
+                    parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+                    if not parts:
+                        continue
+                    joined = " ".join(parts)
+                    lower = joined.lower()
+                    cmdlines.append(lower)
+                    if "steamlaunch" in lower or "appid=" in lower:
+                        for tok in parts:
+                            if tok.lower().startswith("appid="):
+                                val = tok.split("=", 1)[1].strip()
+                                if val.isdigit():
+                                    steam_appids.add(int(val))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return cmdlines, steam_appids
+
+    def poll_status(self) -> bool:
+        def worker() -> None:
+            svc_active = self.is_service_active()
+            new_kb_path = self.device.find_hidraw_path()
+            need_read = new_kb_path is not None and (
+                new_kb_path != self.kb_path or self.kb_state is None
+            )
+            new_state = self.kb_state
+            if new_kb_path is None:
+                new_state = None
+            elif need_read:
+                try:
+                    _, state = self.device.read_state()
+                    if state is not None:
+                        new_state = state
+                except Exception as exc:
+                    print(f"[ak820-tray] HID read error: {exc}", flush=True)
+
+            cmdlines, steam_appids = self._scan_local_processes()
+            with self._state_lock:
+                self.proc_cmdlines = cmdlines
+                self.proc_steam_appids = steam_appids
+
+            self.service_active = svc_active
+            self.kb_path = new_kb_path
+            if need_read or new_kb_path is None:
+                self.kb_state = new_state
+
+            self._evaluate_rules()
+            GLib.idle_add(self._refresh_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _refresh_ui(self) -> bool:
+        self._updating_ui = True
+        try:
+            _, port = self.web_host_port
+            if self.service_active:
+                self.indicator.set_icon_full(ICON_ACTIVE, "AK820 Web Service running")
+                self.item_web_status.set_label(f"Web Service: ● Running ({port})")
+                self.item_start.set_sensitive(False)
+                self.item_stop.set_sensitive(True)
+                self.item_restart.set_sensitive(True)
+            else:
+                self.indicator.set_icon_full(ICON_INACTIVE, "AK820 Web Service stopped")
+                self.item_web_status.set_label("Web Service: ○ Stopped")
+                self.item_start.set_sensitive(True)
+                self.item_stop.set_sensitive(False)
+                self.item_restart.set_sensitive(False)
+
+            if self.kb_path and self.kb_state:
+                b_pct = self.kb_state["brightness"] * 25
+                mname = self.kb_state["mode_name"]
+                prof_str = f" [{self.active_profile_name}]" if self.active_profile_name else ""
+                self.item_kb_status.set_label(f"AK820: {mname} • {b_pct}%{prof_str}")
+
+                self.item_win_lock.set_sensitive(True)
+                self.item_wasd_swap.set_sensitive(True)
+                self.item_win_lock.set_active(bool(self.kb_state["win_lock"]))
+                self.item_wasd_swap.set_active(bool(self.kb_state["wasd_swap"]))
+
+                cur_b = self.kb_state["brightness"]
+                for level, mi in self.brightness_items.items():
+                    mark = "● " if level == cur_b else "   "
+                    label_base = "0 — Off" if level == 0 else f"{level} — {level * 25}%"
+                    mi.set_label(f"{mark}{label_base}")
+
+                cur_m = self.kb_state["mode"]
+                for mid, mi in self.mode_items.items():
+                    mark = "● " if mid == cur_m else "   "
+                    mi.set_label(f"{mark}{MODE_NAMES.get(mid, str(mid))}")
+
+                cur_p = self.kb_state["polling_rate"]
+                for pid, plabel in POLLING_RATES:
+                    mi = self.polling_items.get(pid)
+                    if mi:
+                        mark = "● " if pid == cur_p else "   "
+                        mi.set_label(f"{mark}{plabel}")
+            elif self.kb_path:
+                self.item_kb_status.set_label("AK820: Connected")
+            else:
+                self.item_kb_status.set_label("AK820: Disconnected")
+                self.item_win_lock.set_sensitive(False)
+                self.item_wasd_swap.set_sensitive(False)
+
+            active_names = self._current_activity_labels()
+            with self._state_lock:
+                steam_ids = sorted(self.proc_steam_appids)
+
+            if self.auto_profiles_enabled and self.matched_profile:
+                game_txt = self.matched_game or "Game"
+                self.item_arrpc_status.set_label(
+                    f"Auto-Profile: {game_txt} → {self.matched_profile}"
+                )
+            elif active_names:
+                suffix = "(paused)" if not self.auto_profiles_enabled else "(no rule)"
+                self.item_arrpc_status.set_label(f"arRPC: {active_names[0]} {suffix}")
+            elif steam_ids:
+                suffix = "(paused)" if not self.auto_profiles_enabled else "(no rule)"
+                self.item_arrpc_status.set_label(f"Steam AppID {steam_ids[0]} {suffix}")
+            elif not self.arrpc_connected:
+                self.item_arrpc_status.set_label("arRPC: Offline • Process scan active")
+            else:
+                self.item_arrpc_status.set_label("arRPC: Connected (Idle)")
+
+            for name, mi in self.profile_menu_items.items():
+                prefix = "● " if name == self.active_profile_name else "   "
+                mi.set_label(f"{prefix}{name}")
+
+            self.item_arrpc_toggle.set_active(self.auto_profiles_enabled)
+        finally:
+            self._updating_ui = False
+        return False
+
+    def _current_activity_labels(self) -> List[str]:
+        labels: List[str] = []
+        with self._state_lock:
+            for act in self.arrpc_activities.values():
+                name = (act.get("name") or "").strip()
+                app_id = str(act.get("application_id") or "").strip()
+                if name:
+                    labels.append(name)
+                elif app_id:
+                    labels.append(f"App {app_id}")
+        return labels
+
+    # ------------------------------------------------------------------
+    # Keyboard HID actions
+    # ------------------------------------------------------------------
+    def _run_kb_task(self, fn, profile_name: Optional[str] = None) -> None:
+        def worker() -> None:
+            try:
+                new_state = fn()
+                if new_state is not None:
+                    self.kb_state = new_state
+                    if profile_name is not None:
+                        self.active_profile_name = profile_name if profile_name != "" else None
+            except Exception as exc:
+                print(f"[ak820-tray] Keyboard write error: {exc}", flush=True)
+            GLib.idle_add(self._refresh_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_select_profile(self, _, name: str) -> None:
+        profile = self.config.get("profiles", {}).get(name)
+        if not profile:
+            return
+        self._run_kb_task(lambda: self.device.apply_profile(profile), profile_name=name)
+
+    def on_set_brightness(self, _, level: int) -> None:
+        self._run_kb_task(lambda: self.device.update(brightness=level), profile_name="")
+
+    def on_set_color(self, _, hex_color: str) -> None:
+        self._run_kb_task(
+            lambda: self.device.update(mode=MODE_STATIC, color=hex_color, rainbow=False),
+            profile_name="",
+        )
+
+    def on_toggle_rainbow(self, _) -> None:
+        cur = bool(self.kb_state.get("rainbow", False)) if self.kb_state else False
+        self._run_kb_task(lambda: self.device.update(rainbow=not cur), profile_name="")
+
+    def on_set_mode(self, _, mode_id: int) -> None:
+        self._run_kb_task(lambda: self.device.update(mode=mode_id), profile_name="")
+
+    def on_toggle_win_lock(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating_ui:
+            return
+        enabled = widget.get_active()
+        self._run_kb_task(lambda: self.device.update(win_lock=enabled))
+
+    def on_toggle_wasd_swap(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating_ui:
+            return
+        enabled = widget.get_active()
+        self._run_kb_task(lambda: self.device.update(wasd_swap=enabled))
+
+    def on_set_polling(self, _, rate_id: int) -> None:
+        self._run_kb_task(lambda: self.device.update(polling_rate=rate_id))
+
+    def on_refresh_keyboard(self, _) -> None:
+        def worker() -> None:
+            try:
+                path = self.device.find_hidraw_path()
+                self.kb_path = path
+                if path:
+                    _, state = self.device.read_state()
+                    self.kb_state = state
+                else:
+                    self.kb_state = None
+            except Exception as exc:
+                print(f"[ak820-tray] Refresh error: {exc}", flush=True)
+            GLib.idle_add(self._refresh_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Config & auto-profile toggle
+    # ------------------------------------------------------------------
+    def on_toggle_arrpc(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating_ui:
+            return
+        enabled = widget.get_active()
+        self.config.setdefault("arrpc", {})["enabled"] = enabled
+        self.save_config()
+        if enabled:
+            threading.Thread(target=self._evaluate_rules, daemon=True).start()
+        else:
+            GLib.idle_add(self._refresh_ui)
+
+    def on_open_config(self, _) -> None:
+        self.load_config()
+        for editor in ("gnome-text-editor", "kate", "mousepad", "gedit", "code", "xdg-open"):
+            if shutil.which(editor):
+                subprocess.Popen([editor, CONFIG_PATH])
+                return
+
+    def on_reload_config(self, _) -> None:
+        self.load_config()
+        self._populate_profiles_submenu()
+        self._refresh_ui()
+        threading.Thread(target=self._evaluate_rules, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # arRPC WebSocket listener & rule engine
+    # ------------------------------------------------------------------
+    def _run_arrpc_loop(self) -> None:
+        asyncio.run(self._arrpc_client())
+
+    async def _arrpc_client(self) -> None:
+        try:
+            import websockets
+        except ImportError:
+            print("[ak820-tray] Python 'websockets' module not installed; arRPC listener disabled.", flush=True)
+            return
+
+        while True:
+            ws_url = self.config.get("arrpc", {}).get("ws_url", "ws://127.0.0.1:1337")
+            try:
+                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=10) as ws:
+                    self.arrpc_connected = True
+                    with self._state_lock:
+                        self.arrpc_activities.clear()
+                    GLib.idle_add(self._refresh_ui)
+
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except Exception:
+                            continue
+                        sock_id = str(msg.get("socketId", "default"))
+                        activity = msg.get("activity")
+                        with self._state_lock:
+                            if activity:
+                                self.arrpc_activities[sock_id] = activity
+                            else:
+                                self.arrpc_activities.pop(sock_id, None)
+
+                        self._evaluate_rules()
+                        GLib.idle_add(self._refresh_ui)
+            except Exception:
+                was_connected = self.arrpc_connected
+                self.arrpc_connected = False
+                if was_connected:
+                    GLib.idle_add(self._refresh_ui)
+                await asyncio.sleep(3)
+
+    def _match_rules(self, rules: List[Dict[str, Any]]) -> Tuple[Optional[str], Optional[str]]:
+        with self._state_lock:
+            activities = list(self.arrpc_activities.values())
+            cmdlines = list(self.proc_cmdlines)
+            steam_appids = set(self.proc_steam_appids)
+
+        for rule in rules:
+            profile_name = rule.get("profile")
+            if not profile_name or profile_name not in self.config.get("profiles", {}):
+                continue
+
+            rule_label = str(rule.get("name") or "").strip()
+            match_str = str(rule.get("match", "")).strip()
+            match_app_id = str(rule.get("application_id", "")).strip()
+            match_steam = rule.get("steam_appid")
+            match_proc = str(rule.get("process", "")).strip().lower()
+
+            # 1) Match via arRPC (Discord Rich Presence)
+            for act in activities:
+                act_name = str(act.get("name") or "").strip()
+                act_id = str(act.get("application_id") or "").strip()
+                act_details = str(act.get("details") or "").strip()
+
+                if match_app_id and act_id == match_app_id:
+                    return profile_name, act_name or rule_label or f"App {act_id}"
+
+                if match_str:
+                    if match_str == "*":
+                        return profile_name, act_name or rule_label or f"App {act_id}"
+                    haystack = f"{act_name} {act_details}".lower()
+                    if match_str.lower() in haystack or (act_id and match_str == act_id):
+                        return profile_name, act_name or rule_label or match_str
+
+            # 2) Match via Steam AppID (native Linux and Proton Steam games)
+            if match_steam is not None:
+                try:
+                    steam_id_int = int(match_steam)
+                    if steam_id_int in steam_appids:
+                        return profile_name, rule_label or f"Steam {steam_id_int}"
+                except (ValueError, TypeError):
+                    pass
+
+            # 3) Match via Linux /proc cmdline substring
+            if match_proc:
+                for cmd in cmdlines:
+                    if match_proc in cmd:
+                        return profile_name, rule_label or match_proc
+
+        return None, None
+
+    def _evaluate_rules(self) -> None:
+        if not self.auto_profiles_enabled:
+            return
+
+        with self._eval_lock:
+            rules = self.config.get("rules", [])
+            new_profile, new_game = self._match_rules(rules)
+
+            # Deduplicate: never write to keyboard EEPROM unless the target profile changed
+            if new_profile == self.matched_profile:
+                self.matched_game = new_game
+                return
+
+            prev_profile = self.matched_profile
+            self.matched_profile = new_profile
+            self.matched_game = new_game
+
+            try:
+                if new_profile:
+                    if prev_profile is None:
+                        block, _ = self.device.read_state()
+                        if block is not None:
+                            self.pre_game_block = bytes(block)
+
+                    profile_data = self.config.get("profiles", {}).get(new_profile)
+                    if profile_data:
+                        print(
+                            f"[ak820-tray] Auto-Profile: '{new_game}' detected -> applying '{new_profile}'",
+                            flush=True,
+                        )
+                        new_state = self.device.apply_profile(profile_data)
+                        if new_state is not None:
+                            self.kb_state = new_state
+                            self.active_profile_name = new_profile
+                else:
+                    return_to = self.config.get("arrpc", {}).get("return_to", "previous")
+                    if return_to == "previous" and self.pre_game_block is not None:
+                        print("[ak820-tray] Auto-Profile: game exited -> restoring previous state", flush=True)
+                        if self.device.write_raw_block(self.pre_game_block):
+                            _, new_state = self.device.read_state()
+                            if new_state is not None:
+                                self.kb_state = new_state
+                            self.active_profile_name = None
+                        self.pre_game_block = None
+                    elif return_to in self.config.get("profiles", {}):
+                        print(f"[ak820-tray] Auto-Profile: game exited -> applying '{return_to}'", flush=True)
+                        new_state = self.device.apply_profile(self.config["profiles"][return_to])
+                        if new_state is not None:
+                            self.kb_state = new_state
+                            self.active_profile_name = return_to
+                        self.pre_game_block = None
+            except Exception as exc:
+                print(f"[ak820-tray] Auto-profile switch error: {exc}", flush=True)
+
+            GLib.idle_add(self._refresh_ui)
+
+    # ------------------------------------------------------------------
+    # Local Web Driver service actions
+    # ------------------------------------------------------------------
+    def _wait_for_port(self, host: str, port: int, timeout: float = 4.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection((host, port), timeout=0.3):
+                    return True
+            except OSError:
+                time.sleep(0.15)
+        return False
+
+    def on_open_web(self, _) -> None:
+        def worker() -> None:
+            if self.web_auto_start and not self.is_service_active():
+                subprocess.run(["systemctl", "--user", "start", self.web_service_name])
+                host, port = self.web_host_port
+                self._wait_for_port(host, port, timeout=4.0)
+                self.service_active = self.is_service_active()
+                GLib.idle_add(self._refresh_ui)
+            subprocess.Popen(["xdg-open", self.web_url])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_service_cmd(self, action: str) -> None:
+        def worker() -> None:
+            subprocess.run(["systemctl", "--user", action, self.web_service_name])
+            self.service_active = self.is_service_active()
+            GLib.idle_add(self._refresh_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_start_service(self, _) -> None:
+        self.item_web_status.set_label("Web Service: Starting...")
+        self.item_start.set_sensitive(False)
+        self._run_service_cmd("start")
+
+    def on_stop_service(self, _) -> None:
+        self.item_web_status.set_label("Web Service: Stopping...")
+        self.item_stop.set_sensitive(False)
+        self._run_service_cmd("stop")
+
+    def on_restart_service(self, _) -> None:
+        self.item_web_status.set_label("Web Service: Restarting...")
+        self._run_service_cmd("restart")
+
+    def on_quit(self, _) -> None:
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    app = AK820Tray()
+    Gtk.main()
