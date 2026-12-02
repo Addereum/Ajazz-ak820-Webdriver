@@ -39,7 +39,7 @@ except ValueError:
     gi.require_version("AppIndicator3", "0.1")
     from gi.repository import AppIndicator3 as AppIndicator
 
-from gi.repository import GLib, Gtk
+from gi.repository import Gio, GLib, Gtk
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -270,7 +270,11 @@ class AK820Tray:
 
         # Live UI & hardware state
         self._updating_ui = False
+        self._last_ui_sig: Optional[Tuple[Any, ...]] = None
         self.service_active = False
+        self._dbus_conn: Optional[Gio.DBusConnection] = None
+        self._dbus_sub_id: Optional[int] = None
+        self._systemd_unit_path: Optional[str] = None
         self.kb_path: Optional[str] = None
         self.kb_state: Optional[Dict[str, Any]] = None
         self.active_profile_name: Optional[str] = None
@@ -285,6 +289,8 @@ class AK820Tray:
         self.pre_game_block: Optional[bytes] = None
         self._state_lock = threading.Lock()
         self._eval_lock = threading.Lock()
+        self._monitor_wakeup = threading.Event()
+        self._stop_event = threading.Event()
 
         # AppIndicator setup
         self.indicator = AppIndicator.Indicator.new(
@@ -305,9 +311,12 @@ class AK820Tray:
         self.build_menu()
         self.indicator.set_menu(self.menu)
 
-        # Initial poll & periodic background check
-        self.poll_status()
-        GLib.timeout_add_seconds(3, self.poll_status)
+        # Event-driven systemd D-Bus watcher (zero systemctl subprocess polling)
+        self._init_systemd_dbus()
+
+        # Single reusable background monitor thread (HID hotplug + UID-filtered /proc scan)
+        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
+        self.monitor_thread.start()
 
         # Background arRPC listener thread
         self.arrpc_thread = threading.Thread(target=self._run_arrpc_loop, daemon=True)
@@ -392,6 +401,7 @@ class AK820Tray:
     # ------------------------------------------------------------------
     def build_menu(self) -> None:
         self._updating_ui = True
+        self._last_ui_sig = None
         try:
             for child in self.menu.get_children():
                 self.menu.remove(child)
@@ -586,9 +596,113 @@ class AK820Tray:
         self.profiles_submenu.show_all()
 
     # ------------------------------------------------------------------
-    # Status polling & UI updates
+    # Event-driven systemd D-Bus monitor & low-CPU background loop
     # ------------------------------------------------------------------
+    def _init_systemd_dbus(self) -> None:
+        """Subscribe to systemd user unit state changes over D-Bus (zero polling)."""
+        try:
+            if self._dbus_conn and self._dbus_sub_id is not None:
+                self._dbus_conn.signal_unsubscribe(self._dbus_sub_id)
+                self._dbus_sub_id = None
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._dbus_conn = bus
+
+            # Tell systemd user manager to emit PropertiesChanged signals
+            bus.call_sync(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "Subscribe",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+
+            res = bus.call_sync(
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "LoadUnit",
+                GLib.Variant("(s)", (self.web_service_name,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            unit_path = res.unpack()[0]
+            self._systemd_unit_path = unit_path
+
+            # Initial state read
+            state_var = bus.call_sync(
+                "org.freedesktop.systemd1",
+                unit_path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.freedesktop.systemd1.Unit", "ActiveState")),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            self.service_active = state_var.unpack()[0] == "active"
+
+            # Subscribe to live unit state changes
+            self._dbus_sub_id = bus.signal_subscribe(
+                "org.freedesktop.systemd1",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                unit_path,
+                "org.freedesktop.systemd1.Unit",
+                Gio.DBusSignalFlags.NONE,
+                self._on_systemd_properties_changed,
+                None,
+            )
+        except Exception as exc:
+            print(f"[ak820-tray] systemd D-Bus init failed (using fallback): {exc}", flush=True)
+            self._dbus_conn = None
+            self._systemd_unit_path = None
+            self.service_active = self.is_service_active()
+
+    def _on_systemd_properties_changed(
+        self,
+        _conn: Any,
+        _sender: str,
+        _path: str,
+        _iface: str,
+        _signal: str,
+        params: GLib.Variant,
+        _user_data: Any,
+    ) -> None:
+        try:
+            _iface_name, changed, _invalidated = params.unpack()
+            if "ActiveState" in changed:
+                new_active = changed["ActiveState"] == "active"
+                if new_active != self.service_active:
+                    self.service_active = new_active
+                    self._refresh_ui()
+        except Exception:
+            pass
+
     def is_service_active(self) -> bool:
+        if self._dbus_conn and self._systemd_unit_path:
+            try:
+                state_var = self._dbus_conn.call_sync(
+                    "org.freedesktop.systemd1",
+                    self._systemd_unit_path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.systemd1.Unit", "ActiveState")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+                return state_var.unpack()[0] == "active"
+            except Exception:
+                pass
         try:
             res = subprocess.run(
                 ["systemctl", "--user", "is-active", self.web_service_name],
@@ -602,74 +716,133 @@ class AK820Tray:
             return False
 
     def _scan_local_processes(self) -> Tuple[List[str], Set[int]]:
-        cmdlines: List[str] = []
+        """Lightweight /proc scan filtered to current UID using C-speed byte matching."""
+        matched_cmdlines: List[str] = []
         steam_appids: Set[int] = set()
         my_pid = str(os.getpid())
+        my_uid = os.getuid()
+
+        # Pre-compute lowercase UTF-8 byte needles from configured process rules
+        rules = self.config.get("rules", [])
+        proc_needles: List[bytes] = []
+        for rule in rules:
+            mp = str(rule.get("process", "")).strip().lower()
+            if mp:
+                proc_needles.append(mp.encode("utf-8"))
+
         try:
-            for entry in os.listdir("/proc"):
-                if not entry.isdigit() or entry == my_pid:
-                    continue
-                try:
-                    with open(f"/proc/{entry}/cmdline", "rb") as f:
-                        raw = f.read()
-                    if not raw:
+            with os.scandir("/proc") as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.isdigit() or name == my_pid:
                         continue
-                    parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
-                    if not parts:
+                    try:
+                        if entry.stat(follow_symlinks=False).st_uid != my_uid:
+                            continue
+                        with open(f"/proc/{name}/cmdline", "rb") as f:
+                            raw = f.read(4096)
+                        if not raw:
+                            continue
+                        raw_lower = raw.lower()
+                        if b"appid=" in raw_lower:
+                            for tok in raw.split(b"\x00"):
+                                if tok[:6].lower() == b"appid=":
+                                    val = tok[6:].strip()
+                                    if val.isdigit():
+                                        steam_appids.add(int(val))
+                        for needle in proc_needles:
+                            if needle in raw_lower:
+                                matched_cmdlines.append(
+                                    raw_lower.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+                                )
+                                break
+                    except OSError:
                         continue
-                    joined = " ".join(parts)
-                    lower = joined.lower()
-                    cmdlines.append(lower)
-                    if "steamlaunch" in lower or "appid=" in lower:
-                        for tok in parts:
-                            if tok.lower().startswith("appid="):
-                                val = tok.split("=", 1)[1].strip()
-                                if val.isdigit():
-                                    steam_appids.add(int(val))
-                except OSError:
-                    continue
         except OSError:
             pass
-        return cmdlines, steam_appids
+        return matched_cmdlines, steam_appids
 
-    def poll_status(self) -> bool:
-        def worker() -> None:
-            svc_active = self.is_service_active()
-            new_kb_path = self.device.find_hidraw_path()
+    def _monitor_loop(self) -> None:
+        """Single reusable background worker: checks keyboard hotplug and local games."""
+        while not self._stop_event.is_set():
+            # Fallback service check only if D-Bus subscription is unavailable
+            if self._dbus_sub_id is None:
+                self.service_active = self.is_service_active()
+
+            # Cached hidraw path check: only rescan /sys/class/hidraw if missing or unplugged
+            if self.kb_path and os.path.exists(self.kb_path):
+                new_kb_path: Optional[str] = self.kb_path
+            else:
+                new_kb_path = self.device.find_hidraw_path()
+
             need_read = new_kb_path is not None and (
                 new_kb_path != self.kb_path or self.kb_state is None
             )
-            new_state = self.kb_state
             if new_kb_path is None:
-                new_state = None
+                self.kb_path = None
+                self.kb_state = None
             elif need_read:
+                self.kb_path = new_kb_path
                 try:
                     _, state = self.device.read_state()
                     if state is not None:
-                        new_state = state
+                        self.kb_state = state
                 except Exception as exc:
                     print(f"[ak820-tray] HID read error: {exc}", flush=True)
 
-            cmdlines, steam_appids = self._scan_local_processes()
-            with self._state_lock:
-                self.proc_cmdlines = cmdlines
-                self.proc_steam_appids = steam_appids
+            # Only scan /proc when auto-profiles are enabled
+            if self.auto_profiles_enabled:
+                cmdlines, steam_appids = self._scan_local_processes()
+                with self._state_lock:
+                    self.proc_cmdlines = cmdlines
+                    self.proc_steam_appids = steam_appids
+                self._evaluate_rules()
+            else:
+                with self._state_lock:
+                    if self.proc_cmdlines or self.proc_steam_appids:
+                        self.proc_cmdlines = []
+                        self.proc_steam_appids = set()
 
-            self.service_active = svc_active
-            self.kb_path = new_kb_path
-            if need_read or new_kb_path is None:
-                self.kb_state = new_state
-
-            self._evaluate_rules()
             GLib.idle_add(self._refresh_ui)
+            self._monitor_wakeup.wait(5.0)
+            self._monitor_wakeup.clear()
 
-        threading.Thread(target=worker, daemon=True).start()
-        return True
+    def _refresh_ui(self, force: bool = False) -> bool:
+        _, port = self.web_host_port
+        active_names = self._current_activity_labels()
+        with self._state_lock:
+            steam_ids = sorted(self.proc_steam_appids)
 
-    def _refresh_ui(self) -> bool:
+        kb_sig = None
+        if self.kb_state:
+            kb_sig = (
+                self.kb_state["mode"],
+                self.kb_state["brightness"],
+                self.kb_state["win_lock"],
+                self.kb_state["wasd_swap"],
+                self.kb_state["polling_rate"],
+            )
+
+        sig = (
+            self.i18n.active_lang,
+            self.service_active,
+            port,
+            self.kb_path,
+            kb_sig,
+            self.active_profile_name,
+            self.auto_profiles_enabled,
+            self.arrpc_connected,
+            self.matched_profile,
+            self.matched_game,
+            tuple(active_names),
+            tuple(steam_ids),
+        )
+        if not force and sig == self._last_ui_sig:
+            return False
+        self._last_ui_sig = sig
+
         self._updating_ui = True
         try:
-            _, port = self.web_host_port
             if self.service_active:
                 self.indicator.set_icon_full(ICON_ACTIVE, self.t("icon.running"))
                 self.item_web_status.set_label(self.t("status.web_running", port=port))
@@ -719,10 +892,6 @@ class AK820Tray:
                 self.item_kb_status.set_label(self.t("status.kb_disconnected"))
                 self.item_win_lock.set_sensitive(False)
                 self.item_wasd_swap.set_sensitive(False)
-
-            active_names = self._current_activity_labels()
-            with self._state_lock:
-                steam_ids = sorted(self.proc_steam_appids)
 
             if self.auto_profiles_enabled and self.matched_profile:
                 game_txt = self.matched_game or "Game"
@@ -847,7 +1016,7 @@ class AK820Tray:
         self.i18n.set_language(lang_code)
         self.build_menu()
         self.indicator.set_menu(self.menu)
-        self._refresh_ui()
+        self._refresh_ui(force=True)
 
     def on_toggle_arrpc(self, widget: Gtk.CheckMenuItem) -> None:
         if self._updating_ui:
@@ -855,10 +1024,8 @@ class AK820Tray:
         enabled = widget.get_active()
         self.config.setdefault("arrpc", {})["enabled"] = enabled
         self.save_config()
-        if enabled:
-            threading.Thread(target=self._evaluate_rules, daemon=True).start()
-        else:
-            GLib.idle_add(self._refresh_ui)
+        self._monitor_wakeup.set()
+        GLib.idle_add(self._refresh_ui)
 
     def on_open_config(self, _) -> None:
         self.load_config()
@@ -869,10 +1036,11 @@ class AK820Tray:
 
     def on_reload_config(self, _) -> None:
         self.load_config()
+        self._init_systemd_dbus()
         self.build_menu()
         self.indicator.set_menu(self.menu)
-        self._refresh_ui()
-        threading.Thread(target=self._evaluate_rules, daemon=True).start()
+        self._refresh_ui(force=True)
+        self._monitor_wakeup.set()
 
     # ------------------------------------------------------------------
     # arRPC WebSocket listener & rule engine
@@ -1037,10 +1205,36 @@ class AK820Tray:
                 time.sleep(0.15)
         return False
 
+    def _systemd_action(self, action: str) -> None:
+        """Execute start/stop/restart via systemd D-Bus, falling back to systemctl."""
+        method_map = {
+            "start": "StartUnit",
+            "stop": "StopUnit",
+            "restart": "RestartUnit",
+        }
+        method = method_map.get(action)
+        if method and self._dbus_conn:
+            try:
+                self._dbus_conn.call_sync(
+                    "org.freedesktop.systemd1",
+                    "/org/freedesktop/systemd1",
+                    "org.freedesktop.systemd1.Manager",
+                    method,
+                    GLib.Variant("(ss)", (self.web_service_name, "replace")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                )
+                return
+            except Exception:
+                pass
+        subprocess.run(["systemctl", "--user", action, self.web_service_name])
+
     def on_open_web(self, _) -> None:
         def worker() -> None:
             if self.web_auto_start and not self.is_service_active():
-                subprocess.run(["systemctl", "--user", "start", self.web_service_name])
+                self._systemd_action("start")
                 host, port = self.web_host_port
                 self._wait_for_port(host, port, timeout=4.0)
                 self.service_active = self.is_service_active()
@@ -1051,9 +1245,10 @@ class AK820Tray:
 
     def _run_service_cmd(self, action: str) -> None:
         def worker() -> None:
-            subprocess.run(["systemctl", "--user", action, self.web_service_name])
-            self.service_active = self.is_service_active()
-            GLib.idle_add(self._refresh_ui)
+            self._systemd_action(action)
+            if self._dbus_sub_id is None:
+                self.service_active = self.is_service_active()
+                GLib.idle_add(self._refresh_ui)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1072,6 +1267,8 @@ class AK820Tray:
         self._run_service_cmd("restart")
 
     def on_quit(self, _) -> None:
+        self._stop_event.set()
+        self._monitor_wakeup.set()
         Gtk.main_quit()
 
 
