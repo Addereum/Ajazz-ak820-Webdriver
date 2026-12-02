@@ -1,6 +1,7 @@
 # Multi-stage build for self-hosting the AJAZZ AK820 Web Driver locally
-# Build from repository root:
+# Build from repository root with Podman or Docker:
 #   podman build -f contrib/linux-tray/container/Containerfile -t localhost/ak820-webdriver:latest .
+#   docker build -f contrib/linux-tray/container/Containerfile -t ak820-webdriver:latest .
 
 FROM docker.io/library/node:22-alpine AS builder
 WORKDIR /app

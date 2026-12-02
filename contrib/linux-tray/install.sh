@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Installer for the AJAZZ AK820 Linux Tray Companion & optional rootless Podman Web Driver.
+# Installer for the AJAZZ AK820 Linux Tray Companion & optional local Web Driver
+# (supports Podman Quadlet, Docker, or a native static build without containers).
 
 set -euo pipefail
 
@@ -8,8 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 INSTALL_TRAY=1
-INSTALL_CONTAINER=1
+INSTALL_WEB=1
 INSTALL_UDEV=0
+RUNTIME="auto"
 PORT=5180
 WEB_URL=""
 
@@ -17,12 +19,14 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Install the AJAZZ AK820 Linux tray companion and/or local Podman web driver.
+Install the AJAZZ AK820 Linux tray companion and/or local web driver service.
 
 Options:
-  --tray-only       Install only the system-tray companion (skip Podman build)
-  --container-only  Install only the rootless Podman Quadlet web driver
-  --port PORT       Local port for the Podman web driver (default: 5180)
+  --runtime MODE    Web driver runtime: auto, podman, docker, or native (default: auto)
+                    auto picks: podman -> docker -> native (Node build + Python server)
+  --tray-only       Install only the system-tray companion (skip local web driver)
+  --web-only        Install only the local web driver service (alias: --container-only)
+  --port PORT       Local port for the web driver (default: 5180)
   --url URL         URL opened by the tray/launcher (default: http://localhost:PORT)
   --install-udev    Install udev hidraw permissions to /etc/udev/rules.d/ (uses sudo)
   -h, --help        Show this help message
@@ -31,19 +35,41 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --tray-only)      INSTALL_CONTAINER=0; shift ;;
-    --container-only) INSTALL_TRAY=0; shift ;;
-    --port)           PORT="$2"; shift 2 ;;
-    --url)            WEB_URL="$2"; shift 2 ;;
-    --install-udev)   INSTALL_UDEV=1; shift ;;
-    -h|--help)        usage; exit 0 ;;
-    *)                echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    --runtime)                    RUNTIME="$2"; shift 2 ;;
+    --tray-only)                  INSTALL_WEB=0; shift ;;
+    --web-only|--container-only)  INSTALL_TRAY=0; shift ;;
+    --port)                       PORT="$2"; shift 2 ;;
+    --url)                        WEB_URL="$2"; shift 2 ;;
+    --install-udev)               INSTALL_UDEV=1; shift ;;
+    -h|--help)                    usage; exit 0 ;;
+    *)                            echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
+
+case "${RUNTIME}" in
+  auto|podman|docker|native) ;;
+  *) echo "Error: Invalid --runtime '${RUNTIME}'. Expected: auto, podman, docker, or native." >&2; exit 1 ;;
+esac
 
 if [[ -z "${WEB_URL}" ]]; then
   WEB_URL="http://localhost:${PORT}"
 fi
+
+resolve_runtime() {
+  if [[ "${RUNTIME}" != "auto" ]]; then
+    echo "${RUNTIME}"
+    return
+  fi
+  if command -v podman >/dev/null 2>&1; then
+    echo "podman"
+  elif command -v docker >/dev/null 2>&1; then
+    echo "docker"
+  elif command -v npm >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    echo "native"
+  else
+    echo "none"
+  fi
+}
 
 echo "==> AJAZZ AK820 Linux Companion Installer"
 
@@ -54,23 +80,33 @@ if [[ "${INSTALL_UDEV}" -eq 1 ]]; then
   sudo udevadm trigger --subsystem-match=hidraw
 fi
 
-if [[ "${INSTALL_CONTAINER}" -eq 1 ]]; then
-  if ! command -v podman >/dev/null 2>&1; then
-    echo "Error: podman not found. Install podman or re-run with --tray-only." >&2
-    exit 1
-  fi
+if [[ "${INSTALL_WEB}" -eq 1 ]]; then
+  SELECTED_RUNTIME="$(resolve_runtime)"
+  echo "==> Selected web driver runtime: ${SELECTED_RUNTIME}"
 
-  echo "==> Building rootless Podman image (localhost/ak820-webdriver:latest)..."
-  podman build \
-    -t localhost/ak820-webdriver:latest \
-    -f "${SCRIPT_DIR}/container/Containerfile" \
-    "${REPO_ROOT}"
+  # Clean up conflicting unit definitions from a previous runtime
+  systemctl --user stop ak820-webdriver.service 2>/dev/null || true
 
-  echo "==> Installing Podman Quadlet unit (~/.config/containers/systemd/ak820-webdriver.container)..."
-  mkdir -p "${HOME}/.config/containers/systemd"
-  cat <<EOF > "${HOME}/.config/containers/systemd/ak820-webdriver.container"
+  case "${SELECTED_RUNTIME}" in
+    podman)
+      if ! command -v podman >/dev/null 2>&1; then
+        echo "Error: podman not found. Try --runtime docker, --runtime native, or --tray-only." >&2
+        exit 1
+      fi
+
+      rm -f "${HOME}/.config/systemd/user/ak820-webdriver.service"
+
+      echo "==> Building rootless Podman image (localhost/ak820-webdriver:latest)..."
+      podman build \
+        -t localhost/ak820-webdriver:latest \
+        -f "${SCRIPT_DIR}/container/Containerfile" \
+        "${REPO_ROOT}"
+
+      echo "==> Installing Podman Quadlet unit (~/.config/containers/systemd/ak820-webdriver.container)..."
+      mkdir -p "${HOME}/.config/containers/systemd"
+      cat <<EOF > "${HOME}/.config/containers/systemd/ak820-webdriver.container"
 [Unit]
-Description=AJAZZ AK820 Web Driver Container
+Description=AJAZZ AK820 Web Driver Container (Podman)
 After=network-online.target
 
 [Container]
@@ -81,6 +117,96 @@ PublishPort=127.0.0.1:${PORT}:80
 [Install]
 WantedBy=default.target
 EOF
+      systemctl --user daemon-reload
+      systemctl --user restart ak820-webdriver.service
+      ;;
+
+    docker)
+      if ! command -v docker >/dev/null 2>&1; then
+        echo "Error: docker not found. Try --runtime podman, --runtime native, or --tray-only." >&2
+        exit 1
+      fi
+      if ! docker info >/dev/null 2>&1; then
+        echo "Error: Cannot talk to the Docker daemon as $(whoami)." >&2
+        echo "       Make sure Docker is running and your user is in the 'docker' group:" >&2
+        echo "         sudo usermod -aG docker \$USER   (then log out and back in)" >&2
+        exit 1
+      fi
+
+      DOCKER_BIN="$(command -v docker)"
+      rm -f "${HOME}/.config/containers/systemd/ak820-webdriver.container"
+
+      echo "==> Building Docker image (ak820-webdriver:latest)..."
+      "${DOCKER_BIN}" build \
+        -t ak820-webdriver:latest \
+        -f "${SCRIPT_DIR}/container/Containerfile" \
+        "${REPO_ROOT}"
+
+      echo "==> Installing systemd user service (~/.config/systemd/user/ak820-webdriver.service)..."
+      mkdir -p "${HOME}/.config/systemd/user"
+      cat <<EOF > "${HOME}/.config/systemd/user/ak820-webdriver.service"
+[Unit]
+Description=AJAZZ AK820 Web Driver Container (Docker)
+After=network-online.target
+
+[Service]
+ExecStartPre=-${DOCKER_BIN} rm -f ak820-webdriver
+ExecStart=${DOCKER_BIN} run --rm --name ak820-webdriver -p 127.0.0.1:${PORT}:80 ak820-webdriver:latest
+ExecStop=-${DOCKER_BIN} stop ak820-webdriver
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now ak820-webdriver.service
+      systemctl --user restart ak820-webdriver.service
+      ;;
+
+    native)
+      if ! command -v npm >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        echo "Error: Native runtime requires Node.js (npm) and python3." >&2
+        exit 1
+      fi
+
+      PYTHON_BIN="$(command -v python3)"
+      DIST_DEST="${HOME}/.local/share/ak820-webdriver/dist"
+      rm -f "${HOME}/.config/containers/systemd/ak820-webdriver.container"
+
+      echo "==> Building static production bundle with npm..."
+      (cd "${REPO_ROOT}" && npm ci && npm run build)
+
+      rm -rf "${DIST_DEST}"
+      mkdir -p "$(dirname "${DIST_DEST}")"
+      cp -r "${REPO_ROOT}/dist" "${DIST_DEST}"
+
+      echo "==> Installing native systemd user service (~/.config/systemd/user/ak820-webdriver.service)..."
+      mkdir -p "${HOME}/.config/systemd/user"
+      cat <<EOF > "${HOME}/.config/systemd/user/ak820-webdriver.service"
+[Unit]
+Description=AJAZZ AK820 Web Driver (Local Static Server)
+After=network-online.target
+
+[Service]
+ExecStart=${PYTHON_BIN} -m http.server ${PORT} --bind 127.0.0.1 --directory ${DIST_DEST}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+      systemctl --user daemon-reload
+      systemctl --user enable --now ak820-webdriver.service
+      systemctl --user restart ak820-webdriver.service
+      ;;
+
+    none)
+      echo "Error: Neither podman, docker, nor npm+python3 found." >&2
+      echo "       Install one of them or re-run with --tray-only." >&2
+      exit 1
+      ;;
+  esac
 
   echo "==> Creating desktop launcher (~/.local/share/applications/ak820-webdriver.desktop)..."
   mkdir -p "${HOME}/.local/share/icons" "${HOME}/.local/share/applications"
@@ -99,9 +225,7 @@ EOF
   command -v update-desktop-database >/dev/null 2>&1 && \
     update-desktop-database "${HOME}/.local/share/applications" || true
 
-  systemctl --user daemon-reload
-  systemctl --user restart ak820-webdriver.service
-  echo "    Web driver running at ${WEB_URL}"
+  echo "    Web driver running at ${WEB_URL} (runtime: ${SELECTED_RUNTIME})"
 fi
 
 if [[ "${INSTALL_TRAY}" -eq 1 ]]; then

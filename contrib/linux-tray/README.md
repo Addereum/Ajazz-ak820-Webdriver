@@ -16,11 +16,15 @@ Runs completely isolated from the browser app without modifying any web applicat
   - **Steam AppIDs** (detects `SteamLaunch AppId=<id>` for both native Linux and Proton Steam games)
   - **Linux process matching** (`/proc/<pid>/cmdline` substring match)
   - Automatically saves the pre-game keyboard state (`"return_to": "previous"`) and restores it when the game closes
-- **Self-hosted rootless Podman container (Quadlet)**:
-  - Multi-stage `node:22-alpine` → `nginx:alpine` build served locally on `http://localhost:5180`
-  - Managed via `systemd --user` (`ak820-webdriver.service`) and started on demand from the tray
+- **Self-hosted local Web Driver (auto-detected runtime)**:
+  - **Podman** (rootless Quadlet, multi-stage `node:22-alpine` → `nginx:alpine`)
+  - **Docker** (standard `docker build` + `systemd --user` wrapper service)
+  - **Native** (no container engine required — builds `dist/` with Node.js and serves it via `python3 -m http.server`)
+  - Always registered as `ak820-webdriver.service` (`systemd --user`) and started on demand from the tray
 
 ## Dependencies
+
+Pick **one** runtime for the optional local web driver (**Podman**, **Docker**, or **Node.js ≥ 18**), plus the Python/GTK tray bindings:
 
 ### Fedora (tested on Fedora 45 Workstation / GNOME)
 ```bash
@@ -31,12 +35,14 @@ sudo dnf install podman python3-gobject gtk3 libayatana-appindicator-gtk3 \
 
 ### Ubuntu / Debian
 ```bash
+# Replace podman with docker.io or nodejs+npm if preferred
 sudo apt install podman python3-gi gir1.2-gtk-3.0 \
   gir1.2-ayatanaappindicator3-0.1 python3-websockets python3-pil
 ```
 
 ### Arch Linux
 ```bash
+# Replace podman with docker or nodejs+npm if preferred
 sudo pacman -S podman python-gobject gtk3 libayatana-appindicator \
   python-websockets python-pillow
 ```
@@ -50,9 +56,14 @@ chmod +x contrib/linux-tray/install.sh contrib/linux-tray/uninstall.sh
 ./contrib/linux-tray/install.sh
 ```
 
+By default (`--runtime auto`), the installer automatically picks the first available runtime in order: **Podman → Docker → Native (Node.js + Python)**.
+
 ### Useful flags
-- `./contrib/linux-tray/install.sh --tray-only` — install only the tray companion (no Podman container)
-- `./contrib/linux-tray/install.sh --container-only` — install only the local Podman Quadlet web driver
+- `./contrib/linux-tray/install.sh --runtime podman` — force rootless Podman Quadlet
+- `./contrib/linux-tray/install.sh --runtime docker` — force Docker + `systemd --user` service
+- `./contrib/linux-tray/install.sh --runtime native` — build without containers (`npm run build` + local `python3 -m http.server`)
+- `./contrib/linux-tray/install.sh --tray-only` — install only the tray companion (no local web driver)
+- `./contrib/linux-tray/install.sh --web-only` — install only the local web driver service
 - `./contrib/linux-tray/install.sh --port 5180 --url http://localhost:5180` — customize port / URL
 - `./contrib/linux-tray/install.sh --install-udev` — also install `99-ajazz-ak820.rules` to `/etc/udev/rules.d/`
 
